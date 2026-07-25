@@ -3,7 +3,7 @@
 set -u
 
 SCRIPT_AUTHOR="oKafuChino"
-SCRIPT_VERSION="1.10.1"
+SCRIPT_VERSION="1.10.2"
 BIN_PATH="/usr/local/bin/mihomo"
 CLI_PATH="/usr/local/bin/mh"
 CONFIG_DIR="/etc/mihomo"
@@ -19,8 +19,13 @@ TRAFFIC_CHAIN_OUT="${TRAFFIC_CHAIN}_OUT"
 TRAFFIC_CRON_MARK="mihomo-lite-traffic-auto"
 TRAFFIC_LOCK_DIR="$CONFIG_DIR/traffic.lock"
 PUBLIC_IP_CACHE_TTL="${MIHOMO_PUBLIC_IP_CACHE_TTL:-21600}"
-LOG_DIR="/var/log/mihomo"
+LOG_DIR="${MH_LOG_DIR:-/var/log/mihomo}"
 SERVICE_NAME="mihomo"
+LOGROTATE_CONF_FILE="${MH_LOGROTATE_CONF_FILE:-/etc/logrotate.d/mihomo}"
+LOGROTATE_STATE_FILE="${MH_LOGROTATE_STATE_FILE:-$CONFIG_DIR/logrotate.status}"
+LOG_ROTATE_MAX_SIZE="10M"
+LOG_ROTATE_COUNT=7
+LOG_TOTAL_MAX_KIB="${MH_LOG_TOTAL_MAX_KIB:-51200}"
 RUNTIME_ENV_FILE="$CONFIG_DIR/runtime.env"
 NETWORK_ENV_FILE="$CONFIG_DIR/network.env"
 FEATURES_ENV_FILE="$CONFIG_DIR/features.env"
@@ -1512,6 +1517,80 @@ EOF
   chmod 600 "$CONFIG_FILE"
 }
 
+ensure_logrotate() {
+  command -v logrotate >/dev/null 2>&1 || install_packages logrotate
+}
+
+write_logrotate_config() {
+  mkdir -p "$LOG_DIR" "$(dirname "$LOGROTATE_CONF_FILE")"
+  cat > "$LOGROTATE_CONF_FILE" <<EOF
+$LOG_DIR/${SERVICE_NAME}.log $LOG_DIR/${SERVICE_NAME}.err {
+    daily
+    maxsize $LOG_ROTATE_MAX_SIZE
+    rotate $LOG_ROTATE_COUNT
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    su root root
+}
+EOF
+  chmod 644 "$LOGROTATE_CONF_FILE"
+}
+
+trim_mihomo_logs() {
+  case "$LOG_TOTAL_MAX_KIB" in ''|*[!0-9]*) return 1 ;; esac
+  while :; do
+    log_total_kib="$(du -sk "$LOG_DIR" 2>/dev/null | awk '{ print $1 + 0 }')"
+    case "$log_total_kib" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$log_total_kib" -gt "$LOG_TOTAL_MAX_KIB" ] || return 0
+    oldest_log="$(ls -1tr "$LOG_DIR/${SERVICE_NAME}.log".* "$LOG_DIR/${SERVICE_NAME}.err".* 2>/dev/null | sed -n '1p')"
+    [ -n "$oldest_log" ] && [ -f "$oldest_log" ] || return 0
+    rm -f "$oldest_log"
+  done
+}
+
+apply_log_maintenance() {
+  mkdir -p "$LOG_DIR"
+  ensure_logrotate || return 1
+  write_logrotate_config || return 1
+  logrotate -s "$LOGROTATE_STATE_FILE" "$LOGROTATE_CONF_FILE" >/dev/null 2>&1 || true
+  trim_mihomo_logs
+}
+
+log_directory_usage() {
+  du -sh "$LOG_DIR" 2>/dev/null | awk '{ print $1 }'
+}
+
+log_maintenance_menu() {
+  need_root
+  ensure_installed
+  screen_title "日志维护与清理"
+  before_usage="$(log_directory_usage)"
+  [ -n "$before_usage" ] || before_usage="0"
+  ui_warn "当前 Mihomo 日志占用：$before_usage"
+  apply_log_maintenance || {
+    ui_error "无法应用日志轮转配置。"
+    return 1
+  }
+  ui_prompt "是否立即强制轮转并清理历史日志？输入 y 确认："
+  read -r logrotate_confirm || true
+  case "$logrotate_confirm" in
+    y|Y|yes|YES)
+      logrotate -f -s "$LOGROTATE_STATE_FILE" "$LOGROTATE_CONF_FILE" >/dev/null 2>&1 || {
+        ui_error "日志轮转失败，请检查 logrotate 配置。"
+        return 1
+      }
+      trim_mihomo_logs
+      ;;
+    *) ui_warn "已应用自动轮转配置，未立即强制轮转。" ;;
+  esac
+  after_usage="$(log_directory_usage)"
+  [ -n "$after_usage" ] || after_usage="0"
+  ui_success "日志维护完成，当前占用：$after_usage。"
+}
+
 write_systemd_service() {
   cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
@@ -1526,6 +1605,8 @@ Environment=GOMEMLIMIT=$MIHOMO_GOMEMLIMIT
 Environment=GOGC=$MIHOMO_GOGC
 Environment=GOMAXPROCS=$MIHOMO_GOMAXPROCS
 Environment=GODEBUG=$MIHOMO_GODEBUG
+StandardOutput=append:$LOG_DIR/${SERVICE_NAME}.log
+StandardError=append:$LOG_DIR/${SERVICE_NAME}.err
 ExecStart=$BIN_PATH -d $CONFIG_DIR -f $CONFIG_FILE
 Restart=on-failure
 RestartSec=2s
@@ -1592,6 +1673,7 @@ install_core() {
   ui_section "安装系统依赖"
   install_packages curl gzip openssl
   mkdir -p "$CONFIG_DIR" "$LOG_DIR"
+  apply_log_maintenance || ui_warn "日志轮转配置未完全应用，安装完成后可输入 mh 88 重试。"
 
   download_url="$(latest_download_url)"
   tmp_file="$(make_temp /tmp/mihomo.XXXXXX)"
@@ -3384,6 +3466,7 @@ apply_saved_runtime_service() {
 
   validate_runtime_tuning
   write_runtime_tuning
+  apply_log_maintenance
   apply_runtime_service
 }
 
@@ -3826,7 +3909,7 @@ uninstall_all() {
 
   cleanup_user_traffic_rules
   cleanup_traffic_auto_refresh
-  rm -f "$BIN_PATH" "$CLI_PATH"
+  rm -f "$BIN_PATH" "$CLI_PATH" "$LOGROTATE_CONF_FILE"
   rm -rf "$CONFIG_DIR" "$LOG_DIR"
   ui_success "卸载完成。"
 }
@@ -3836,12 +3919,12 @@ menu() {
     clear 2>/dev/null || true
     current_status="$(service_status_text)"
     multi_user_menu_line=""
-    menu_choices="0-9/22/33/44/55/66"
-    invalid_choices="0-9、22、33、44、55 或 66"
+    menu_choices="0-9/22/33/44/55/66/88"
+    invalid_choices="0-9、22、33、44、55、66 或 88"
     if multi_user_enabled; then
       multi_user_menu_line="   ${C_GREEN}77.${C_RESET} 多用户管理面板"
-      menu_choices="0-9/22/33/44/55/66/77"
-      invalid_choices="0-9、22、33、44、55、66 或 77"
+      menu_choices="0-9/22/33/44/55/66/77/88"
+      invalid_choices="0-9、22、33、44、55、66、77 或 88"
     fi
     
     cat <<EOF
@@ -3871,8 +3954,9 @@ ${C_CYAN}----------------------------------------------------${C_RESET}
    ${C_GREEN}22.${C_RESET} 一键生成 Reality + Hysteria2 + AnyTLS
    ${C_GREEN}33.${C_RESET} 一键重命名所有节点
    ${C_GREEN}44.${C_RESET} 性能优化菜单
-   ${C_GREEN}55.${C_RESET} sysctl 网络优化
-   ${C_GREEN}66.${C_RESET} IPv6 支持设置
+    ${C_GREEN}55.${C_RESET} sysctl 网络优化
+    ${C_GREEN}66.${C_RESET} IPv6 支持设置
+    ${C_GREEN}88.${C_RESET} 日志维护与清理
 $multi_user_menu_line
 ${C_CYAN}----------------------------------------------------${C_RESET}
  ${C_GREEN}0.${C_RESET} => 退出脚本面板
@@ -3896,6 +3980,7 @@ EOF
       44) performance_tuning_menu; pause ;;
       55) optimize_sysctl_network; pause ;;
       66) ipv6_settings_menu; pause ;;
+      88) log_maintenance_menu; pause ;;
       77)
         if multi_user_enabled; then
           multi_user_panel; pause
@@ -3909,26 +3994,29 @@ EOF
   done
 }
 
-case "${1:-}" in
-  install) install_core ;;
-  add) add_node ;;
-  combo|batch|22) add_combo_nodes ;;
-  rename|rename-all|33) rename_all_nodes ;;
-  perf|performance|tune|44) performance_tuning_menu ;;
-  apply-runtime|runtime-apply) apply_saved_runtime_service ;;
-  sysctl|netopt|55) optimize_sysctl_network ;;
-  ipv6|ip6|66) ipv6_settings_menu ;;
-  traffic|usage) need_root; ensure_installed; update_user_traffic_from_connections ;;
-  traffic-auto) run_traffic_auto_refresh ;;
-  traffic-cron|auto-traffic|traffic-auto-menu) need_root; ensure_installed; traffic_auto_refresh_menu ;;
-  sub-user|user-sub|user-subscription) need_root; ensure_installed; show_user_subscription ;;
-  users|user|multi-user|77) multi_user_panel ;;
-  list|nodes) show_all_nodes ;;
-  config) show_config ;;
-  delete|del|remove) delete_node ;;
-  restart) need_root; ensure_installed; restart_service ;;
-  logs|log) show_logs ;;
-  update) update_script ;;
-  uninstall) uninstall_all ;;
-  *) menu ;;
-esac
+if [ "${MH_LIB_ONLY:-0}" != "1" ]; then
+  case "${1:-}" in
+    install) install_core ;;
+    add) add_node ;;
+    combo|batch|22) add_combo_nodes ;;
+    rename|rename-all|33) rename_all_nodes ;;
+    perf|performance|tune|44) performance_tuning_menu ;;
+    apply-runtime|runtime-apply) apply_saved_runtime_service ;;
+    sysctl|netopt|55) optimize_sysctl_network ;;
+    ipv6|ip6|66) ipv6_settings_menu ;;
+    traffic|usage) need_root; ensure_installed; update_user_traffic_from_connections ;;
+    traffic-auto) run_traffic_auto_refresh ;;
+    traffic-cron|auto-traffic|traffic-auto-menu) need_root; ensure_installed; traffic_auto_refresh_menu ;;
+    sub-user|user-sub|user-subscription) need_root; ensure_installed; show_user_subscription ;;
+    users|user|multi-user|77) multi_user_panel ;;
+    list|nodes) show_all_nodes ;;
+    config) show_config ;;
+    delete|del|remove) delete_node ;;
+    restart) need_root; ensure_installed; restart_service ;;
+    logs|log) show_logs ;;
+    logs-clean|logrotate|88) log_maintenance_menu ;;
+    update) update_script ;;
+    uninstall) uninstall_all ;;
+    *) menu ;;
+  esac
+fi

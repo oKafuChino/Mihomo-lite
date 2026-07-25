@@ -1,4 +1,4 @@
-# ✨ Mihomo Lite - 一键配置脚本 V1.10.1
+# ✨ Mihomo Lite - 一键配置脚本 V1.10.2
 <!-- GitHub Badges -->
 ![Ubuntu](https://img.shields.io/badge/Ubuntu-22.04%2B-orange?logo=ubuntu)
 ![Debian](https://img.shields.io/badge/Debian-12%2B-red?logo=debian)
@@ -34,6 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 * **📊 节点管理**：查看所有已建节点、单节点链接以及 **Base64 聚合订阅**，支持单节点删除、一键清空和批量重命名。
 * **⚙️ 服务运维**：一键查看 YAML 配置文件、重启服务进程。
 * **🚀 性能优化**：支持运行时参数调优、省资源稳连模式、高吞吐/跑满带宽模式、sysctl 网络优化和公网 IP 本地缓存。
+* **🧹 日志维护**：自动轮转 Mihomo 服务日志，单文件达到 10MiB 或每日轮转，保留 7 份压缩归档并限制总占用为 50MiB。
 * **🌐 IPv6 支持**：支持开启 IPv6 监听、IPv6 DNS 解析和 IPv6 节点分享地址。
 * **👥 多用户管理**：可在初次安装 Mihomo 内核时选择安装，支持用户独立端口、增删启停、到期时间、独立流量配额、手动/自动流量统计和用户专属订阅分发。
 * **📡 运行监控**：实时查看 Mihomo 运行日志。
@@ -57,6 +58,8 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 菜单输入 `55` 可尝试应用 sysctl 网络优化，包括 BBR、队列、TCP/UDP 缓冲和本地端口范围。LXC 容器可能无法写入部分参数，脚本会自动跳过无权限项目。
 
 菜单输入 `66` 可配置 IPv6 支持：关闭 IPv6、开启 IPv6 监听但继续分享 IPv4、开启并优先分享 IPv6、手动指定分享 IP 或刷新公网 IP 缓存。
+
+菜单输入 `88` 可查看 Mihomo 日志占用、重新生成日志轮转配置，并按需立即轮转和清理旧归档，不会重启 Mihomo 服务。
 
 如果初次安装 Mihomo 内核时选择启用多用户管理，菜单会显示 `77`。进入后可添加、查看、删除、启用/禁用用户，设置到期时间和流量配额，手动刷新用户流量统计，开启每 10 分钟自动刷新，并分发用户专属订阅；未启用时不会显示该入口，也不会创建多用户数据库。
 
@@ -82,6 +85,8 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 | **网络参数** | `/etc/mihomo/network.env` | 存储 IPv6 开关和分享地址偏好 |
 | **公网 IP 缓存** | `/etc/mihomo/public.ip` | 缓存 IPv4 / IPv6 分享地址，默认 6 小时自动过期 |
 | **日志目录** | `/var/log/mihomo/` | 存储服务的运行与连接日志 |
+| **日志轮转配置** | `/etc/logrotate.d/mihomo` | 每日或单文件达到 10MiB 时轮转，保留 7 份压缩归档 |
+| **日志轮转状态** | `/etc/mihomo/logrotate.status` | 记录 Mihomo 专用轮转状态 |
 
 *💡 后台守护服务名称：`mihomo`*
 
@@ -91,6 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 
 * 默认关闭 `fake-ip` 缓存，DNS 使用 `redir-host`。
 * 默认日志级别为 `warning`，减少高流量时的日志开销。
+* Mihomo 标准输出和错误输出会写入 `/var/log/mihomo/`，由 `logrotate` 自动轮转；目录总量超过 50MiB 时，脚本只会删除最旧的轮转归档，不会删除当前日志。
 * 执行 `mh install` 时会提示填写 `GOMEMLIMIT`、`GOGC` 和 `GOMAXPROCS`，并自动写入 `GODEBUG=madvdontneed=1` 以降低 Go 运行时长期保留的 RSS。
 * `GOMEMLIMIT` 会优先按 cgroup v2/v1 硬内存限制生成推荐值，给系统、TLS/QUIC 缓冲和内核网络缓冲预留余量；不会把 `memory.high` 或可能显示宿主机内存的 `/proc/meminfo` 当作容器限制。
 * 推荐档默认使用更高的 `GOGC`，在 `GOMEMLIMIT` 兜底下减少 Go GC 频率，降低高速率下的 CPU 开销。

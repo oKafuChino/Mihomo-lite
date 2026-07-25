@@ -2,3 +2,6 @@
 *.log
 *.tmp
 .env
+docs/superpowers/plans/2026-07-25-log-retention.md
+/docs
+/tests

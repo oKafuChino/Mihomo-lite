@@ -181,8 +181,11 @@ install_packages() {
     apk add --no-cache ca-certificates "$@" </dev/null
   elif command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update </dev/null
-    apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" ca-certificates "$@" </dev/null
+    apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update </dev/null || true
+    apt-get install -y --no-install-recommends \
+      -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
+      -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+      ca-certificates "$@" </dev/null
   else
     red "未找到 apk 或 apt-get，无法自动安装依赖。"
     exit 1
@@ -946,21 +949,37 @@ detect_arch() {
 latest_download_url() {
   arch="$(detect_arch)"
   printf ' %s[+] %s%s\n' "$C_YELLOW" "获取 Mihomo 最新版本信息" "$C_RESET" >&2
-  release_json="$(curl -fsSL --connect-timeout 10 --max-time 30 "$GITHUB_API" 2>/dev/null || curl -4 -fsSL --connect-timeout 10 --max-time 30 "$GITHUB_API" 2>/dev/null || true)"
-  if [ -z "$release_json" ]; then
-    red "无法访问 mihomo GitHub Release API（超时或网络受限）。" >&2
-    exit 1
+  download_url=""
+
+  if [ -z "${MIHOMO_GITHUB_API:-}" ]; then
+    tag_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 10 --max-time 20 "https://github.com/MetaCubeX/mihomo/releases/latest" 2>/dev/null || curl -4 -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 10 --max-time 20 "https://github.com/MetaCubeX/mihomo/releases/latest" 2>/dev/null || true)"
+    tag="${tag_url##*/}"
+    case "$tag" in
+      v[0-9]*)
+        assets_html="$(curl -fsSL --connect-timeout 10 --max-time 20 "https://github.com/MetaCubeX/mihomo/releases/expanded_assets/$tag" 2>/dev/null || curl -4 -fsSL --connect-timeout 10 --max-time 20 "https://github.com/MetaCubeX/mihomo/releases/expanded_assets/$tag" 2>/dev/null || true)"
+        if [ -n "$assets_html" ]; then
+          rel_urls="$(printf '%s\n' "$assets_html" | grep -Eo "/MetaCubeX/mihomo/releases/download/[^\"]*mihomo-linux-${arch}[^\"]*\.gz" || true)"
+          rel_path="$(printf '%s\n' "$rel_urls" | grep -Ei "compatible.*\.gz$" | head -n 1 || true)"
+          [ -n "$rel_path" ] || rel_path="$(printf '%s\n' "$rel_urls" | head -n 1 || true)"
+          [ -n "$rel_path" ] && download_url="https://github.com${rel_path}"
+        fi
+        ;;
+    esac
   fi
 
-  urls="$(printf '%s\n' "$release_json" | sed -n 's/.*"browser_download_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-  download_url="$(printf '%s\n' "$urls" | grep -Ei "mihomo-linux-${arch}.*compatible.*\.gz$" | head -n 1 || true)"
-
   if [ -z "$download_url" ]; then
-    download_url="$(printf '%s\n' "$urls" | grep -Ei "mihomo-linux-${arch}.*\.gz$" | head -n 1 || true)"
+    release_json="$(curl -fsSL --connect-timeout 10 --max-time 30 "$GITHUB_API" 2>/dev/null || curl -4 -fsSL --connect-timeout 10 --max-time 30 "$GITHUB_API" 2>/dev/null || true)"
+    if [ -n "$release_json" ]; then
+      urls="$(printf '%s\n' "$release_json" | sed -n 's/.*"browser_download_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+      download_url="$(printf '%s\n' "$urls" | grep -Ei "mihomo-linux-${arch}.*compatible.*\.gz$" | head -n 1 || true)"
+      if [ -z "$download_url" ]; then
+        download_url="$(printf '%s\n' "$urls" | grep -Ei "mihomo-linux-${arch}.*\.gz$" | head -n 1 || true)"
+      fi
+    fi
   fi
 
   if [ -z "$download_url" ]; then
-    red "没有找到适配 linux-$arch 的 mihomo release 资产。"
+    red "无法获取适配 linux-$arch 的 Mihomo 下载地址（超时、GitHub API 限流或网络受限）。" >&2
     exit 1
   fi
 
@@ -1559,7 +1578,7 @@ apply_log_maintenance() {
   mkdir -p "$LOG_DIR"
   ensure_logrotate || return 1
   write_logrotate_config || return 1
-  logrotate -s "$LOGROTATE_STATE_FILE" "$LOGROTATE_CONF_FILE" >/dev/null 2>&1 || true
+  logrotate -s "$LOGROTATE_STATE_FILE" "$LOGROTATE_CONF_FILE" </dev/null >/dev/null 2>&1 || true
   trim_mihomo_logs
 }
 
@@ -1619,9 +1638,9 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload
-  systemctl enable "$SERVICE_NAME" >/dev/null
-  systemctl restart "$SERVICE_NAME"
+  systemctl daemon-reload </dev/null
+  systemctl enable "$SERVICE_NAME" </dev/null >/dev/null
+  systemctl restart "$SERVICE_NAME" </dev/null
 }
 
 write_openrc_service() {
@@ -1647,8 +1666,8 @@ depend() {
 }
 EOF
   chmod +x "/etc/init.d/${SERVICE_NAME}"
-  rc-update add "$SERVICE_NAME" default >/dev/null
-  rc-service "$SERVICE_NAME" restart
+  rc-update add "$SERVICE_NAME" default </dev/null >/dev/null
+  rc-service "$SERVICE_NAME" restart </dev/null
 }
 
 restart_service() {
@@ -1700,13 +1719,16 @@ install_core() {
     ui_warn "下载失败，尝试使用 IPv4 重新下载..."
     curl -4 -fL --connect-timeout 10 --max-time 180 "$download_url" -o "$tmp_file" || {
       rm -f "$tmp_file" "$bin_tmp"
+      red "下载 Mihomo 内核失败：$download_url"
       exit 1
     }
   fi
-  gzip -dc "$tmp_file" > "$bin_tmp" || {
+  if ! gzip -dc "$tmp_file" > "$bin_tmp" || [ ! -s "$bin_tmp" ]; then
     rm -f "$tmp_file" "$bin_tmp"
+    red "解压 Mihomo 内核失败，请检查下载文件是否完整。"
     exit 1
-  }
+  fi
+  mkdir -p "$(dirname "$BIN_PATH")"
   chmod +x "$bin_tmp"
   mv "$bin_tmp" "$BIN_PATH"
   rm -f "$tmp_file"

@@ -48,6 +48,8 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 2.  **Hysteria2**（上下行固定为 10Gbps）
 3.  **AnyTLS**
 4.  **VLESS + WebSocket**
+5.  **Shadowsocks 2022**（支持 `2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`）
+6.  **TUIC v5**（支持 `bbr` 拥塞控制与 `h3` ALPN）
 
 菜单输入 `22` 可批量生成 Reality + Hysteria2 + AnyTLS，默认 SNI 为 `www.amd.com`，自动避开已存在的节点名和端口，并在最后统一重启服务。
 
@@ -134,9 +136,11 @@ MIHOMO_GOMEMLIMIT=384MiB MIHOMO_GOGC=150 MIHOMO_GOMAXPROCS=2 MIHOMO_GODEBUG=madv
 
 * VLESS + Reality / VLESS + WebSocket：为用户生成独立 UUID。
 * Hysteria2 / AnyTLS：为用户生成独立密码。
+* Shadowsocks 2022：按绑定节点加密方式为用户生成独立 Base64 密钥。
+* TUIC v5：为用户生成独立 UUID 与密码组合。
 * 到期、禁用和超出流量配额的用户会在重新渲染配置时自动从独立 listener 中排除。
 * 菜单 `77` -> `8` 会通过 iptables 按用户端口刷新流量统计，也可执行 `mh traffic`；开启 IPv6 监听时会同步使用 `ip6tables` 统计 IPv6 流量。
-* 第一次刷新会建立 `/etc/mihomo/traffic.db` 快照；后续刷新会按用户端口的实际协议统计入站和出站字节增量，Hysteria2 只挂 UDP 规则，VLESS / AnyTLS 只挂 TCP 规则，减少低配容器的包路径 CPU 开销。
+* 第一次刷新会建立 `/etc/mihomo/traffic.db` 快照；后续刷新会按用户端口的实际协议统计入站和出站字节增量，Hysteria2 / TUIC v5 只挂 UDP 规则，VLESS / AnyTLS 只挂 TCP 规则，Shadowsocks 2022 同时挂 TCP 与 UDP 规则，减少低配容器的包路径 CPU 开销。
 * 手动刷新流量统计只在用户达到流量配额、需要移除 listener 时才会重载服务。
 * 用户端口、启停状态、到期/配额或用户列表变化时，脚本会重建 iptables 统计规则并重置流量快照，已累计的 `used_bytes` 不会被清零。
 * 该方案不再依赖 Mihomo `/connections` 是否返回用户字段。LXC 容器需要具备 iptables / ip6tables / NET_ADMIN 权限，否则只能管理用户，无法读取端口流量计数。

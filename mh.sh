@@ -42,6 +42,7 @@ MIHOMO_PREFER_IPV6="${MIHOMO_PREFER_IPV6:-}"
 MIHOMO_MULTI_USER="${MIHOMO_MULTI_USER:-}"
 HY2_UP_MBPS=10000
 HY2_DOWN_MBPS=10000
+SUPPORTED_PROTO_RE='^(vless-reality|hysteria2|anytls|vless-ws|ss2022|tuicv5)$'
 GITHUB_API="${MIHOMO_GITHUB_API:-https://api.github.com/repos/MetaCubeX/mihomo/releases/latest}"
 SCRIPT_RAW_URL="${MH_SCRIPT_RAW_URL:-https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/mh.sh}"
 
@@ -860,10 +861,17 @@ user_name_exists() {
   awk -F'|' -v n="$user_name" '$1 == n { found = 1 } END { exit found ? 0 : 1 }' "$USERS_DB"
 }
 
+is_supported_proto() {
+  case "${1:-}" in
+    vless-reality|hysteria2|anytls|vless-ws|ss2022|tuicv5) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 node_record_by_index() {
   node_index="$1"
-  awk -F'|' -v n="$node_index" '
-    $1 == "vless-reality" || $1 == "hysteria2" || $1 == "anytls" || $1 == "vless-ws" {
+  awk -F'|' -v n="$node_index" -v re="$SUPPORTED_PROTO_RE" '
+    $1 ~ re {
       i++
       if (i == n) { print; exit }
     }
@@ -1019,6 +1027,26 @@ create_reality_keypair() {
   fi
 
   printf '%s|%s' "$private_key" "$public_key"
+}
+
+create_ss2022_password() {
+  ss_cipher="${1:-2022-blake3-aes-128-gcm}"
+  need_openssl
+  case "$ss_cipher" in
+    2022-blake3-aes-128-gcm) key_bytes=16 ;;
+    2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305) key_bytes=32 ;;
+    *) key_bytes=16 ;;
+  esac
+  ss_key="$(openssl rand -base64 "$key_bytes" 2>/dev/null | tr -d '\r\n')"
+  if [ -z "$ss_key" ]; then
+    red "生成 Shadowsocks 2022 密钥失败。"
+    exit 1
+  fi
+  printf '%s' "$ss_key"
+}
+
+create_tuicv5_credential() {
+  printf '%s:%s' "$(new_uuid)" "$(rand_alnum 32)"
 }
 
 ensure_tls_cert() {
@@ -1249,6 +1277,141 @@ public_ip() {
   printf 'YOUR_SERVER_IP'
 }
 
+render_listener_block() {
+  listener_proto="$1"
+  listener_name="$2"
+  listener_port="$3"
+  listener_address_value="$4"
+  listener_cred="$5"
+  listener_value2="${6:-}"
+  listener_value3="${7:-}"
+  listener_value4="${8:-}"
+  listener_value5="${9:-}"
+  listener_value6="${10:-}"
+
+  listener_name_yaml="$(yaml_escape "$listener_name")"
+  listener_address_yaml="$(yaml_escape "$listener_address_value")"
+
+  case "$listener_proto" in
+    vless-reality)
+      listener_uuid_yaml="$(yaml_escape "$listener_cred")"
+      listener_sni_yaml="$(yaml_escape "$listener_value2")"
+      listener_dest_yaml="$(yaml_escape "$listener_value3")"
+      listener_private_key_yaml="$(yaml_escape "$listener_value4")"
+      listener_short_id_yaml="$(yaml_escape "$listener_value6")"
+      cat <<EOF
+  - name: "$listener_name_yaml"
+    type: vless
+    port: $listener_port
+    listen: "$listener_address_yaml"
+    users:
+      - username: "$listener_name_yaml"
+        uuid: "$listener_uuid_yaml"
+    tls: true
+    reality-config:
+      dest: "$listener_dest_yaml"
+      private-key: "$listener_private_key_yaml"
+      short-id:
+        - "$listener_short_id_yaml"
+      server-names:
+        - "$listener_sni_yaml"
+EOF
+      ;;
+    hysteria2)
+      listener_password_yaml="$(yaml_escape "$listener_cred")"
+      listener_cert_yaml="$(yaml_escape "$listener_value3")"
+      listener_key_yaml="$(yaml_escape "$listener_value4")"
+      listener_salamander_yaml="$(yaml_escape "$listener_value5")"
+      cat <<EOF
+  - name: "$listener_name_yaml"
+    type: hysteria2
+    port: $listener_port
+    listen: "$listener_address_yaml"
+    users:
+      "$listener_name_yaml": "$listener_password_yaml"
+    certificate: "$listener_cert_yaml"
+    private-key: "$listener_key_yaml"
+    up: ${HY2_UP_MBPS} Mbps
+    down: ${HY2_DOWN_MBPS} Mbps
+EOF
+      if [ -n "$listener_salamander_yaml" ]; then
+        cat <<EOF
+    obfs: salamander
+    obfs-password: "$listener_salamander_yaml"
+EOF
+      fi
+      ;;
+    anytls)
+      listener_password_yaml="$(yaml_escape "$listener_cred")"
+      listener_cert_yaml="$(yaml_escape "$listener_value3")"
+      listener_key_yaml="$(yaml_escape "$listener_value4")"
+      cat <<EOF
+  - name: "$listener_name_yaml"
+    type: anytls
+    port: $listener_port
+    listen: "$listener_address_yaml"
+    users:
+      "$listener_name_yaml": "$listener_password_yaml"
+    certificate: "$listener_cert_yaml"
+    private-key: "$listener_key_yaml"
+EOF
+      ;;
+    vless-ws)
+      listener_uuid_yaml="$(yaml_escape "$listener_cred")"
+      listener_ws_path_yaml="$(yaml_escape "$listener_value2")"
+      cat <<EOF
+  - name: "$listener_name_yaml"
+    type: vless
+    port: $listener_port
+    listen: "$listener_address_yaml"
+    allow-insecure: true
+    users:
+      - username: "$listener_name_yaml"
+        uuid: "$listener_uuid_yaml"
+    ws-path: "$listener_ws_path_yaml"
+EOF
+      ;;
+    ss2022)
+      listener_password_yaml="$(yaml_escape "$listener_cred")"
+      listener_cipher_yaml="$(yaml_escape "${listener_value2:-2022-blake3-aes-128-gcm}")"
+      cat <<EOF
+  - name: "$listener_name_yaml"
+    type: shadowsocks
+    port: $listener_port
+    listen: "$listener_address_yaml"
+    cipher: "$listener_cipher_yaml"
+    password: "$listener_password_yaml"
+    udp: true
+EOF
+      ;;
+    tuicv5)
+      tuic_uuid="${listener_cred%%:*}"
+      tuic_password="${listener_cred#*:}"
+      [ "$tuic_password" != "$listener_cred" ] || tuic_password="$tuic_uuid"
+      tuic_uuid_yaml="$(yaml_escape "$tuic_uuid")"
+      tuic_password_yaml="$(yaml_escape "$tuic_password")"
+      listener_cert_yaml="$(yaml_escape "$listener_value3")"
+      listener_key_yaml="$(yaml_escape "$listener_value4")"
+      cat <<EOF
+  - name: "$listener_name_yaml"
+    type: tuic
+    port: $listener_port
+    listen: "$listener_address_yaml"
+    users:
+      "$tuic_uuid_yaml": "$tuic_password_yaml"
+    certificate: "$listener_cert_yaml"
+    private-key: "$listener_key_yaml"
+    congestion-controller: bbr
+    max-idle-time: 15000
+    authentication-timeout: 1000
+    alpn:
+      - h3
+    max-udp-relay-packet-size: 1500
+EOF
+      ;;
+  esac
+}
+
 render_user_listener() {
   render_user_name="$1"
   render_user_node="$2"
@@ -1263,87 +1426,7 @@ render_user_listener() {
   IFS='|' read -r render_proto render_node_name render_node_port render_value1 render_value2 render_value3 render_value4 render_value5 render_value6 <<EOF
 $render_node_record
 EOF
-  render_user_name_yaml="$(yaml_escape "$render_user_name")"
-  render_user_credential_yaml="$(yaml_escape "$render_user_credential")"
-  render_listen_address_yaml="$(yaml_escape "$render_listen_address")"
-
-  case "$render_user_proto" in
-    vless-reality)
-      render_sni="$(yaml_escape "$render_value2")"
-      render_dest="$(yaml_escape "$render_value3")"
-      render_private_key="$(yaml_escape "$render_value4")"
-      render_short_id="$(yaml_escape "$render_value6")"
-      cat <<EOF
-  - name: "$render_user_name_yaml"
-    type: vless
-    port: $render_user_port
-    listen: "$render_listen_address_yaml"
-    users:
-      - username: "$render_user_name_yaml"
-        uuid: "$render_user_credential_yaml"
-    tls: true
-    reality-config:
-      dest: "$render_dest"
-      private-key: "$render_private_key"
-      short-id:
-        - "$render_short_id"
-      server-names:
-        - "$render_sni"
-EOF
-      ;;
-    hysteria2)
-      render_sni="$(yaml_escape "$render_value2")"
-      render_cert_file="$(yaml_escape "$render_value3")"
-      render_key_file="$(yaml_escape "$render_value4")"
-      render_salamander_password="$(yaml_escape "$render_value5")"
-      cat <<EOF
-  - name: "$render_user_name_yaml"
-    type: hysteria2
-    port: $render_user_port
-    listen: "$render_listen_address_yaml"
-    users:
-      "$render_user_name_yaml": "$render_user_credential_yaml"
-    certificate: "$render_cert_file"
-    private-key: "$render_key_file"
-    up: ${HY2_UP_MBPS} Mbps
-    down: ${HY2_DOWN_MBPS} Mbps
-EOF
-      if [ -n "$render_salamander_password" ]; then
-        cat <<EOF
-    obfs: salamander
-    obfs-password: "$render_salamander_password"
-EOF
-      fi
-      ;;
-    anytls)
-      render_cert_file="$(yaml_escape "$render_value3")"
-      render_key_file="$(yaml_escape "$render_value4")"
-      cat <<EOF
-  - name: "$render_user_name_yaml"
-    type: anytls
-    port: $render_user_port
-    listen: "$render_listen_address_yaml"
-    users:
-      "$render_user_name_yaml": "$render_user_credential_yaml"
-    certificate: "$render_cert_file"
-    private-key: "$render_key_file"
-EOF
-      ;;
-    vless-ws)
-      render_ws_path="$(yaml_escape "$render_value2")"
-      cat <<EOF
-  - name: "$render_user_name_yaml"
-    type: vless
-    port: $render_user_port
-    listen: "$render_listen_address_yaml"
-    allow-insecure: true
-    users:
-      - username: "$render_user_name_yaml"
-        uuid: "$render_user_credential_yaml"
-    ws-path: "$render_ws_path"
-EOF
-      ;;
-  esac
+  render_listener_block "$render_user_proto" "$render_user_name" "$render_user_port" "$render_listen_address" "$render_user_credential" "$render_value2" "$render_value3" "$render_value4" "$render_value5" "$render_value6"
 }
 
 render_user_listeners() {
@@ -1406,96 +1489,7 @@ EOF
     printf 'listeners:\n' >> "$tmp_file"
     while IFS='|' read -r cfg_proto cfg_node_name cfg_node_port cfg_value1 cfg_value2 cfg_value3 cfg_value4 cfg_value5 cfg_value6; do
       [ -n "$cfg_proto" ] || continue
-      cfg_node_name_yaml="$(yaml_escape "$cfg_node_name")"
-      cfg_listen_address_yaml="$(yaml_escape "$cfg_listen_address")"
-      case "$cfg_proto" in
-        vless-reality)
-          cfg_node_uuid="$(yaml_escape "$cfg_value1")"
-          cfg_sni="$(yaml_escape "$cfg_value2")"
-          cfg_dest="$(yaml_escape "$cfg_value3")"
-          cfg_private_key="$(yaml_escape "$cfg_value4")"
-          cfg_short_id="$(yaml_escape "$cfg_value6")"
-          cat >> "$tmp_file" <<EOF
-  - name: "$cfg_node_name_yaml"
-    type: vless
-    port: $cfg_node_port
-    listen: "$cfg_listen_address_yaml"
-    users:
-      - username: "$cfg_node_name_yaml"
-        uuid: "$cfg_node_uuid"
-EOF
-          cat >> "$tmp_file" <<EOF
-    tls: true
-    reality-config:
-      dest: "$cfg_dest"
-      private-key: "$cfg_private_key"
-      short-id:
-        - "$cfg_short_id"
-      server-names:
-        - "$cfg_sni"
-EOF
-          ;;
-        hysteria2)
-          cfg_node_password="$(yaml_escape "$cfg_value1")"
-          cfg_cert_file="$(yaml_escape "$cfg_value3")"
-          cfg_key_file="$(yaml_escape "$cfg_value4")"
-          cfg_salamander_password="$(yaml_escape "$cfg_value5")"
-          cat >> "$tmp_file" <<EOF
-  - name: "$cfg_node_name_yaml"
-    type: hysteria2
-    port: $cfg_node_port
-    listen: "$cfg_listen_address_yaml"
-    users:
-      "$cfg_node_name_yaml": "$cfg_node_password"
-EOF
-          cat >> "$tmp_file" <<EOF
-    certificate: "$cfg_cert_file"
-    private-key: "$cfg_key_file"
-    up: ${HY2_UP_MBPS} Mbps
-    down: ${HY2_DOWN_MBPS} Mbps
-EOF
-          if [ -n "$cfg_salamander_password" ]; then
-            cat >> "$tmp_file" <<EOF
-    obfs: salamander
-    obfs-password: "$cfg_salamander_password"
-EOF
-          fi
-          ;;
-        anytls)
-          cfg_node_password="$(yaml_escape "$cfg_value1")"
-          cfg_cert_file="$(yaml_escape "$cfg_value3")"
-          cfg_key_file="$(yaml_escape "$cfg_value4")"
-          cat >> "$tmp_file" <<EOF
-  - name: "$cfg_node_name_yaml"
-    type: anytls
-    port: $cfg_node_port
-    listen: "$cfg_listen_address_yaml"
-    users:
-      "$cfg_node_name_yaml": "$cfg_node_password"
-EOF
-          cat >> "$tmp_file" <<EOF
-    certificate: "$cfg_cert_file"
-    private-key: "$cfg_key_file"
-EOF
-          ;;
-        vless-ws)
-          cfg_node_uuid="$(yaml_escape "$cfg_value1")"
-          cfg_ws_path="$(yaml_escape "$cfg_value2")"
-          cat >> "$tmp_file" <<EOF
-  - name: "$cfg_node_name_yaml"
-    type: vless
-    port: $cfg_node_port
-    listen: "$cfg_listen_address_yaml"
-    allow-insecure: true
-    users:
-      - username: "$cfg_node_name_yaml"
-        uuid: "$cfg_node_uuid"
-EOF
-          cat >> "$tmp_file" <<EOF
-    ws-path: "$cfg_ws_path"
-EOF
-          ;;
-      esac
+      render_listener_block "$cfg_proto" "$cfg_node_name" "$cfg_node_port" "$cfg_listen_address" "$cfg_value1" "$cfg_value2" "$cfg_value3" "$cfg_value4" "$cfg_value5" "$cfg_value6" >> "$tmp_file"
     done < "$NODES_DB"
     render_user_listeners >> "$tmp_file"
   else
@@ -1724,8 +1718,8 @@ ensure_installed() {
 
 node_name_exists() {
   name="$1"
-  awk -F'|' -v n="$name" '
-    $1 == "vless-reality" || $1 == "hysteria2" || $1 == "anytls" || $1 == "vless-ws" {
+  awk -F'|' -v n="$name" -v re="$SUPPORTED_PROTO_RE" '
+    $1 ~ re {
       if ($2 == n) found = 1
     }
     END { exit found ? 0 : 1 }
@@ -1734,8 +1728,8 @@ node_name_exists() {
 
 port_in_use() {
   port="$1"
-  if awk -F'|' -v p="$port" '
-    $1 == "vless-reality" || $1 == "hysteria2" || $1 == "anytls" || $1 == "vless-ws" {
+  if awk -F'|' -v p="$port" -v re="$SUPPORTED_PROTO_RE" '
+    $1 ~ re {
       if ($3 == p) found = 1
     }
     END { exit found ? 0 : 1 }
@@ -1826,7 +1820,7 @@ append_user_traffic_rules_for_cmd() {
     case "${user_port:-}" in ''|*[!0-9]*) continue ;; esac
     is_user_active "$user_enabled" "$user_expire" "$user_quota" "$user_used" || continue
     case "$user_proto" in
-      hysteria2)
+      hysteria2|tuicv5)
         "$traffic_fw" -A "$TRAFFIC_CHAIN_IN" -p udp --dport "$user_port" 2>/dev/null || true
         "$traffic_fw" -A "$TRAFFIC_CHAIN_OUT" -p udp --sport "$user_port" 2>/dev/null || true
         ;;
@@ -1834,7 +1828,7 @@ append_user_traffic_rules_for_cmd() {
         "$traffic_fw" -A "$TRAFFIC_CHAIN_IN" -p tcp --dport "$user_port" 2>/dev/null || true
         "$traffic_fw" -A "$TRAFFIC_CHAIN_OUT" -p tcp --sport "$user_port" 2>/dev/null || true
         ;;
-      *)
+      ss2022|*)
         "$traffic_fw" -A "$TRAFFIC_CHAIN_IN" -p tcp --dport "$user_port" 2>/dev/null || true
         "$traffic_fw" -A "$TRAFFIC_CHAIN_IN" -p udp --dport "$user_port" 2>/dev/null || true
         "$traffic_fw" -A "$TRAFFIC_CHAIN_OUT" -p tcp --sport "$user_port" 2>/dev/null || true
@@ -2090,6 +2084,8 @@ protocol_label() {
     hysteria2) printf 'Hysteria2' ;;
     anytls) printf 'AnyTLS' ;;
     vless-ws) printf 'VLESS-WS' ;;
+    ss2022) printf 'SS2022' ;;
+    tuicv5) printf 'TUICv5' ;;
     *) printf '%s' "$1" ;;
   esac
 }
@@ -2146,6 +2142,21 @@ node_share_link() {
       ws_host_query="$(url_query "$ws_host")"
       printf 'vless://%s@%s:%s?encryption=none&security=none&type=ws&host=%s&path=%s#%s\n' \
         "$node_uuid" "$server_host" "$node_port" "$ws_host_query" "$ws_path" "$link_name"
+      ;;
+    ss2022)
+      node_password="$(url_path "$value1")"
+      ss_cipher="$(url_path "${value2:-2022-blake3-aes-128-gcm}")"
+      printf 'ss://%s:%s@%s:%s#%s\n' \
+        "$ss_cipher" "$node_password" "$server_host" "$node_port" "$link_name"
+      ;;
+    tuicv5)
+      tuic_uuid="${value1%%:*}"
+      tuic_raw_password="${value1#*:}"
+      [ "$tuic_raw_password" != "$value1" ] || tuic_raw_password="$tuic_uuid"
+      tuic_password="$(url_path "$tuic_raw_password")"
+      sni="$(url_query "$value2")"
+      printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&alpn=h3&sni=%s&udp_relay_mode=native&allow_insecure=1#%s\n' \
+        "$tuic_uuid" "$tuic_password" "$server_host" "$node_port" "$sni" "$link_name"
       ;;
   esac
 }
@@ -2277,6 +2288,52 @@ add_vless_ws_node() {
   print_node_link vless-ws "$node_name" "$node_port" "$node_uuid" "$ws_path" "$ws_host" "" "" ""
 }
 
+add_ss2022_node() {
+  screen_title "创建 Shadowsocks 2022 节点"
+  prompt_node_name ss2022
+  node_name="$SELECTED_NODE_NAME"
+  prompt_port
+  node_port="$SELECTED_NODE_PORT"
+  cat <<EOF
+ ${C_YELLOW}[+] 请选择加密方式${C_RESET}
+   ${C_GREEN}1.${C_RESET} 2022-blake3-aes-128-gcm（默认）
+   ${C_GREEN}2.${C_RESET} 2022-blake3-aes-256-gcm
+   ${C_GREEN}3.${C_RESET} 2022-blake3-chacha20-poly1305
+EOF
+  ui_prompt "请输入数字选择 (1-3，默认 1)："
+  read -r cipher_choice || true
+  case "${cipher_choice:-1}" in
+    1) ss_cipher="2022-blake3-aes-128-gcm" ;;
+    2) ss_cipher="2022-blake3-aes-256-gcm" ;;
+    3) ss_cipher="2022-blake3-chacha20-poly1305" ;;
+    *) red "无效加密方式选择。"; exit 1 ;;
+  esac
+  node_password="$(create_ss2022_password "$ss_cipher")"
+  append_node "ss2022|$node_name|$node_port|$node_password|$ss_cipher||||"
+  ui_success "Shadowsocks 2022 节点已生成并重启服务。"
+  print_node_link ss2022 "$node_name" "$node_port" "$node_password" "$ss_cipher" "" "" "" ""
+}
+
+add_tuicv5_node() {
+  screen_title "创建 TUIC v5 节点"
+  prompt_node_name tuicv5
+  node_name="$SELECTED_NODE_NAME"
+  prompt_port
+  node_port="$SELECTED_NODE_PORT"
+  ui_prompt "请输入 TLS SNI / 证书域名（默认 www.amd.com）："
+  read -r sni || true
+  [ -n "$sni" ] || sni="www.amd.com"
+  sni="$(sanitize_sni_field "$sni")"
+  [ -n "$sni" ] || sni="www.amd.com"
+  tuic_cred="$(create_tuicv5_credential)"
+  cert_pair="$(ensure_tls_cert "$node_name" "$sni")" || exit 1
+  cert_file="${cert_pair%%|*}"
+  key_file="${cert_pair#*|}"
+  append_node "tuicv5|$node_name|$node_port|$tuic_cred|$sni|$cert_file|$key_file||"
+  ui_success "TUIC v5 节点已生成并重启服务。"
+  print_node_link tuicv5 "$node_name" "$node_port" "$tuic_cred" "$sni" "$cert_file" "$key_file" "" ""
+}
+
 add_combo_nodes() {
   need_root
   ensure_installed
@@ -2367,31 +2424,32 @@ rename_all_nodes() {
   hy2_count=0
   anytls_count=0
   ws_count=0
+  ss2022_count=0
+  tuicv5_count=0
   while IFS='|' read -r proto node_name node_port value1 value2 value3 value4 value5 value6; do
     db_line="$(printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' "$proto" "$node_name" "$node_port" "$value1" "$value2" "$value3" "$value4" "$value5" "$value6")"
     [ -n "$proto" ] || continue
-    case "$proto" in
-      vless-reality|hysteria2|anytls|vless-ws)
-        proto_name="$(protocol_label "$proto")"
-        case "$proto" in
-          vless-reality) reality_count=$((reality_count + 1)); proto_count="$reality_count" ;;
-          hysteria2) hy2_count=$((hy2_count + 1)); proto_count="$hy2_count" ;;
-          anytls) anytls_count=$((anytls_count + 1)); proto_count="$anytls_count" ;;
-          vless-ws) ws_count=$((ws_count + 1)); proto_count="$ws_count" ;;
-        esac
-        new_name="${country_emoji}${country_name}-${provider}-${proto_name}"
-        if [ "$proto_count" -gt 1 ]; then
-          new_name="${new_name}-${proto_count}"
-        fi
-        new_name="$(sanitize_db_field "$new_name")"
-        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-          "$proto" "$new_name" "$node_port" "$value1" "$value2" "$value3" "$value4" "$value5" "$value6" >> "$tmp_file"
-        printf '%s|%s|%s\n' "$proto" "$node_name" "$new_name" >> "$rename_map_file"
-        ;;
-      *)
-        printf '%s\n' "$db_line" >> "$tmp_file"
-        ;;
-    esac
+    if is_supported_proto "$proto"; then
+      proto_name="$(protocol_label "$proto")"
+      case "$proto" in
+        vless-reality) reality_count=$((reality_count + 1)); proto_count="$reality_count" ;;
+        hysteria2) hy2_count=$((hy2_count + 1)); proto_count="$hy2_count" ;;
+        anytls) anytls_count=$((anytls_count + 1)); proto_count="$anytls_count" ;;
+        vless-ws) ws_count=$((ws_count + 1)); proto_count="$ws_count" ;;
+        ss2022) ss2022_count=$((ss2022_count + 1)); proto_count="$ss2022_count" ;;
+        tuicv5) tuicv5_count=$((tuicv5_count + 1)); proto_count="$tuicv5_count" ;;
+      esac
+      new_name="${country_emoji}${country_name}-${provider}-${proto_name}"
+      if [ "$proto_count" -gt 1 ]; then
+        new_name="${new_name}-${proto_count}"
+      fi
+      new_name="$(sanitize_db_field "$new_name")"
+      printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+        "$proto" "$new_name" "$node_port" "$value1" "$value2" "$value3" "$value4" "$value5" "$value6" >> "$tmp_file"
+      printf '%s|%s|%s\n' "$proto" "$node_name" "$new_name" >> "$rename_map_file"
+    else
+      printf '%s\n' "$db_line" >> "$tmp_file"
+    fi
   done < "$NODES_DB"
 
   mv "$tmp_file" "$NODES_DB"
@@ -2434,11 +2492,13 @@ ${C_CYAN}====================================================${C_RESET}
    ${C_GREEN}2.${C_RESET} Hysteria2
    ${C_GREEN}3.${C_RESET} AnyTLS
    ${C_GREEN}4.${C_RESET} VLESS + WebSocket
+   ${C_GREEN}5.${C_RESET} Shadowsocks 2022
+   ${C_GREEN}6.${C_RESET} TUIC v5
 ${C_CYAN}----------------------------------------------------${C_RESET}
  ${C_GREEN}0.${C_RESET} => 返回主菜单
 ${C_CYAN}====================================================${C_RESET}
 EOF
-  ui_prompt "请输入数字选择 (0-4)："
+  ui_prompt "请输入数字选择 (0-6)："
   read -r protocol_choice || true
 
   case "$protocol_choice" in
@@ -2446,6 +2506,8 @@ EOF
     2) add_hysteria2_node ;;
     3) add_anytls_node ;;
     4) add_vless_ws_node ;;
+    5) add_ss2022_node ;;
+    6) add_tuicv5_node ;;
     0) return 0 ;;
     *) red "无效选择。"; exit 1 ;;
   esac
@@ -2468,15 +2530,13 @@ show_all_nodes() {
   : > "$sub_file"
   while IFS='|' read -r proto node_name node_port value1 value2 value3 value4 value5 value6; do
     [ -n "$proto" ] || continue
-    case "$proto" in
-      vless-reality|hysteria2|anytls|vless-ws)
-        node_link="$(node_share_link "$proto" "$node_name" "$node_port" "$value1" "$value2" "$value3" "$value4" "$value5" "$value6")"
-        printf ' %s%s.%s %s%s%s  protocol=%s  port=%s\n' "$C_GREEN" "$i" "$C_RESET" "$C_BOLD" "$node_name" "$C_RESET" "$proto" "$node_port"
-        printf '   %s\n\n' "$node_link"
-        printf '%s\n' "$node_link" >> "$sub_file"
-        i=$((i + 1))
-        ;;
-    esac
+    if is_supported_proto "$proto"; then
+      node_link="$(node_share_link "$proto" "$node_name" "$node_port" "$value1" "$value2" "$value3" "$value4" "$value5" "$value6")"
+      printf ' %s%s.%s %s%s%s  protocol=%s  port=%s\n' "$C_GREEN" "$i" "$C_RESET" "$C_BOLD" "$node_name" "$C_RESET" "$proto" "$node_port"
+      printf '   %s\n\n' "$node_link"
+      printf '%s\n' "$node_link" >> "$sub_file"
+      i=$((i + 1))
+    fi
   done < "$NODES_DB"
 
   if [ -s "$sub_file" ]; then
@@ -2502,12 +2562,10 @@ list_nodes() {
   i=1
   while IFS='|' read -r proto node_name node_port value1 value2 value3 value4 value5 value6; do
     [ -n "$proto" ] || continue
-    case "$proto" in
-      vless-reality|hysteria2|anytls|vless-ws)
-        printf ' %s%s.%s %s%s%s  protocol=%s  port=%s\n' "$C_GREEN" "$i" "$C_RESET" "$C_BOLD" "$node_name" "$C_RESET" "$proto" "$node_port"
-        i=$((i + 1))
-        ;;
-    esac
+    if is_supported_proto "$proto"; then
+      printf ' %s%s.%s %s%s%s  protocol=%s  port=%s\n' "$C_GREEN" "$i" "$C_RESET" "$C_BOLD" "$node_name" "$C_RESET" "$proto" "$node_port"
+      i=$((i + 1))
+    fi
   done < "$NODES_DB"
 }
 
@@ -2560,8 +2618,8 @@ delete_node() {
     return 0
   fi
 
-  deleted="$(awk -F'|' -v n="$choice" '
-    $1 == "vless-reality" || $1 == "hysteria2" || $1 == "anytls" || $1 == "vless-ws" {
+  deleted="$(awk -F'|' -v n="$choice" -v re="$SUPPORTED_PROTO_RE" '
+    $1 ~ re {
       i++
       if (i == n) { print $2; exit }
     }
@@ -2582,8 +2640,8 @@ delete_node() {
   esac
 
   tmp_file="$(make_temp "$CONFIG_DIR/nodes.XXXXXX")"
-  awk -F'|' -v n="$choice" '
-    $1 == "vless-reality" || $1 == "hysteria2" || $1 == "anytls" || $1 == "vless-ws" {
+  awk -F'|' -v n="$choice" -v re="$SUPPORTED_PROTO_RE" '
+    $1 ~ re {
       i++
       if (i == n) next
     }
@@ -2694,6 +2752,12 @@ EOF
       ;;
     hysteria2|anytls)
       user_credential="$(rand_alnum 32)"
+      ;;
+    ss2022)
+      user_credential="$(create_ss2022_password "$user_value2")"
+      ;;
+    tuicv5)
+      user_credential="$(create_tuicv5_credential)"
       ;;
     *)
       ui_error "该节点协议暂不支持多用户。"

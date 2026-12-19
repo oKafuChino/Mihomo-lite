@@ -21,7 +21,7 @@
 curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install.sh | sudo sh
 ```
 
-安装完成后输入 `mh` 打开菜单，再选择 `4` 安装 / 更新 Mihomo 内核。
+安装脚本会自动安装 `mh` 面板，并在初次安装时自动以当前环境的最优运行参数部署 Mihomo 内核；安装完成后直接输入 `mh` 即可打开管理面板。
 
 ---
 
@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 * **🔗 节点生成**：一键生成代理节点，并自动输出可复制导入的节点链接。
 * **📊 节点管理**：查看所有已建节点、单节点链接以及 **Base64 聚合订阅**，支持单节点删除、一键清空和批量重命名。
 * **⚙️ 服务运维**：一键查看 YAML 配置文件、重启服务进程。
-* **🚀 性能优化**：支持运行时参数调优、省资源稳连模式、高吞吐/跑满带宽模式和公网 IP 本地缓存。
+* **🚀 自动调优**：初次安装自动按容器资源探测配置最优运行参数，并支持公网 IP 本地缓存。
 * **🧹 日志维护**：自动轮转 Mihomo 服务日志，单文件达到 10MiB 或每日轮转，保留 7 份压缩归档并限制总占用为 50MiB。
 * **🌐 IPv6 支持**：支持开启 IPv6 监听、IPv6 DNS 解析和 IPv6 节点分享地址。
 * **👥 多用户管理**：可在初次安装 Mihomo 内核时选择安装，支持用户独立端口、增删启停、到期时间、独立流量配额、手动/自动流量统计和用户专属订阅分发。
@@ -45,7 +45,7 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 生成节点功能目前内置了以下主流且高效的协议组合：
 
 1.  **VLESS + Reality** 
-2.  **Hysteria2**（上下行固定为 10Gbps）
+2.  **Hysteria2**（支持自定义上下行最大带宽，默认 10000 Mbps）
 3.  **AnyTLS**
 4.  **VLESS + WebSocket**
 5.  **Shadowsocks 2022**（支持 `2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`）
@@ -53,13 +53,11 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 
 菜单输入 `33` 可批量重命名所有节点，格式为 `国家旗帜Emoji国家全称-服务商名称-节点协议`，国家旗帜会根据输入的国家自动识别。
 
-菜单输入 `44` 可调整 Mihomo 的 `GOMEMLIMIT`、`GOGC` 和 `GOMAXPROCS`，支持省资源稳连、系统推荐、高吞吐/跑满带宽和自定义参数。
-
 菜单输入 `66` 可配置 IPv6 支持：关闭 IPv6、开启 IPv6 监听但继续分享 IPv4、开启并优先分享 IPv6、手动指定分享 IP 或刷新公网 IP 缓存。
 
 菜单输入 `88` 可查看 Mihomo 日志占用、重新生成日志轮转配置，并按需立即轮转和清理旧归档，不会重启 Mihomo 服务。
 
-如果初次安装 Mihomo 内核时选择启用多用户管理，菜单会显示 `77`。进入后可添加、查看、删除、启用/禁用用户，设置到期时间和流量配额，手动刷新用户流量统计，开启每 10 分钟自动刷新，并分发用户专属订阅；未启用时不会显示该入口，也不会创建多用户数据库。
+如果初次安装脚本时选择启用多用户管理，菜单会显示 `77`。进入后可添加、查看、删除、启用/禁用用户，设置到期时间和流量配额，手动刷新用户流量统计，开启每 10 分钟自动刷新，并分发用户专属订阅；未启用时不会显示该入口，也不会创建多用户数据库。
 
 ---
 
@@ -95,21 +93,18 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 * 默认关闭 `fake-ip` 缓存，DNS 使用 `redir-host`。
 * 默认日志级别为 `warning`，减少高流量时的日志开销。
 * Mihomo 标准输出和错误输出会写入 `/var/log/mihomo/`，由 `logrotate` 自动轮转；目录总量超过 50MiB 时，脚本只会删除最旧的轮转归档，不会删除当前日志。
-* 执行 `mh install` 时会提示填写 `GOMEMLIMIT`、`GOGC` 和 `GOMAXPROCS`，并自动写入 `GODEBUG=madvdontneed=1` 以降低 Go 运行时长期保留的 RSS。
+* 初次安装会自动按探测到的资源写入 `GOMEMLIMIT`、`GOGC` 和 `GOMAXPROCS`，并自动写入 `GODEBUG=madvdontneed=1` 以降低 Go 运行时长期保留的 RSS。
 * `GOMEMLIMIT` 会优先按 cgroup v2/v1 硬内存限制生成推荐值，给系统、TLS/QUIC 缓冲和内核网络缓冲预留余量；不会把 `memory.high` 或可能显示宿主机内存的 `/proc/meminfo` 当作容器限制。
 * 推荐档默认使用更高的 `GOGC`，在 `GOMEMLIMIT` 兜底下减少 Go GC 频率，降低高速率下的 CPU 开销。
 * `GOMAXPROCS` 会优先按 cgroup CPU 配额推荐，避免 LXC 容器误用宿主机 CPU 数导致调度开销过高。
 * 当检测到 cgroup CPU quota 小于 1 核时，脚本会按 CPU 严重受限容器处理：限制 `GOMAXPROCS=1`，提高 `GOGC`，减少调度和 GC 额外开销。
-* 后续可通过菜单 `44` 随时切换运行时性能档位；其中省资源稳连和高吞吐/跑满带宽模式会关闭自动流量统计并移除 iptables 统计规则，减少包路径开销。
 * 未检测到明确内存限制时，Alpine 使用更保守推荐值，Debian / Ubuntu 使用略高推荐值；检测到 128/256/512MiB 等小内存容器时会自动下调 `GOMEMLIMIT`，同时避免把 `GOGC` 压得过低导致 CPU 消耗过高。
 
-也可以通过环境变量直接指定并重写服务：
+也可以通过环境变量在安装或 `mh apply-runtime` 时直接指定运行参数：
 
 ```sh
-MIHOMO_GOMEMLIMIT=384MiB MIHOMO_GOGC=150 MIHOMO_GOMAXPROCS=2 MIHOMO_GODEBUG=madvdontneed=1 mh install
+MIHOMO_GOMEMLIMIT=384MiB MIHOMO_GOGC=150 MIHOMO_GOMAXPROCS=2 MIHOMO_GODEBUG=madvdontneed=1 mh apply-runtime
 ```
-
-如果容器内存极低、CPU quota 小于 1 核，或多线程测速后仍然断流，优先在菜单 `44` 使用 `省资源稳连模式`；需要压测带宽时使用 `高吞吐/跑满带宽模式`，该模式同样会暂停自动流量统计和 iptables 统计链。
 
 节点链接里的公网 IP 会缓存到 `/etc/mihomo/public.ip`，默认 6 小时自动过期。也可以删除该文件立即刷新，或通过环境变量 `MIHOMO_PUBLIC_IP_CACHE_TTL` 调整缓存秒数。
 
@@ -125,7 +120,7 @@ MIHOMO_GOMEMLIMIT=384MiB MIHOMO_GOGC=150 MIHOMO_GOMAXPROCS=2 MIHOMO_GODEBUG=madv
 
 ### 👥 多用户管理说明
 
-多用户管理只能在首次执行 `mh install` 安装 Mihomo 内核时选择是否启用。未启用时，主菜单不会显示 `77`，也不会创建 `/etc/mihomo/users.db`。
+多用户管理只能在初次安装时选择是否启用。未启用时，主菜单不会显示 `77`，也不会创建 `/etc/mihomo/users.db`。
 
 启用后，用户会绑定到已有节点。添加用户时可手动指定独立监听端口，也可直接回车自动分配；脚本会根据原节点参数渲染独立 listener：
 
@@ -144,4 +139,3 @@ MIHOMO_GOMEMLIMIT=384MiB MIHOMO_GOGC=150 MIHOMO_GOMAXPROCS=2 MIHOMO_GODEBUG=madv
 * 菜单 `77` -> `11` 可修改指定用户的独立监听端口。
 * 菜单 `77` -> `12` 可启用或关闭每 10 分钟自动刷新流量统计，也可执行 `mh traffic-cron`；自动任务通过 root crontab 调用 `mh traffic-auto`，并使用轻量锁避免刷新重叠。
 * 自动刷新只记录用量，不会在后台主动重启 Mihomo；需要立即执行超额用户限制时，手动运行 `mh traffic` 或在面板执行 `77` -> `7`。
-* 如果低配 Alpine/LXC 需要优先降低 CPU 或跑满带宽，可在菜单 `44` 使用省资源稳连或高吞吐/跑满带宽模式。两者都会关闭自动流量统计并清理 iptables 统计规则；之后手动执行 `mh traffic` 会重新建立统计规则。

@@ -60,4 +60,9 @@ fi
 
 chmod +x "$tmp_file"
 mv "$tmp_file" "$CLI_PATH"
+
+if [ ! -x "/usr/local/bin/mihomo" ] || [ ! -f "/etc/mihomo/config.yaml" ]; then
+  "$CLI_PATH" install || exit 1
+fi
+
 green "安装完成。现在可以输入 mh 打开管理面板。"

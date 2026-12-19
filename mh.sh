@@ -587,10 +587,7 @@ write_runtime_tuning() {
   chmod 600 "$RUNTIME_ENV_FILE"
 }
 
-prompt_runtime_tuning() {
-  env_mem="$MIHOMO_GOMEMLIMIT"
-  env_gogc="$MIHOMO_GOGC"
-  env_gomaxprocs="$MIHOMO_GOMAXPROCS"
+apply_optimal_runtime_tuning() {
   load_runtime_tuning
   recommended="$(recommended_runtime)"
   recommended_mem="${recommended%%|*}"
@@ -598,39 +595,11 @@ prompt_runtime_tuning() {
   recommended_gogc="${recommended_rest%%|*}"
   recommended_gomaxprocs="${recommended_rest#*|}"
   [ "$recommended_gomaxprocs" = "$recommended_rest" ] && recommended_gomaxprocs="$(effective_cpu_count)"
-  detected_memory_mib="$(memory_limit_mib)"
 
-  ui_section "设置 Mihomo 运行参数"
-  case "$detected_memory_mib" in
-    ''|*[!0-9]*) ui_warn "未检测到明确的容器内存限制，将使用系统类型推荐值。" ;;
-    *) ui_warn "检测到可用内存约 ${detected_memory_mib}MiB，推荐值已按低内存容器预留余量。" ;;
-  esac
-  if [ -z "$env_mem" ]; then
-    default_mem="${MIHOMO_GOMEMLIMIT:-$recommended_mem}"
-    ui_prompt "请输入 GOMEMLIMIT（默认 $default_mem，推荐 $recommended_mem）："
-    read -r input_mem || true
-    MIHOMO_GOMEMLIMIT="${input_mem:-$default_mem}"
-  else
-    ui_warn "使用环境变量 GOMEMLIMIT=$MIHOMO_GOMEMLIMIT"
-  fi
-
-  if [ -z "$env_gogc" ]; then
-    default_gogc="${MIHOMO_GOGC:-$recommended_gogc}"
-    ui_prompt "请输入 GOGC（默认 $default_gogc，推荐 $recommended_gogc）："
-    read -r input_gogc || true
-    MIHOMO_GOGC="${input_gogc:-$default_gogc}"
-  else
-    ui_warn "使用环境变量 GOGC=$MIHOMO_GOGC"
-  fi
-
-  if [ -z "$env_gomaxprocs" ]; then
-    default_gomaxprocs="${MIHOMO_GOMAXPROCS:-$recommended_gomaxprocs}"
-    ui_prompt "请输入 GOMAXPROCS（默认 $default_gomaxprocs，推荐 $recommended_gomaxprocs）："
-    read -r input_gomaxprocs || true
-    MIHOMO_GOMAXPROCS="${input_gomaxprocs:-$default_gomaxprocs}"
-  else
-    ui_warn "使用环境变量 GOMAXPROCS=$MIHOMO_GOMAXPROCS"
-  fi
+  [ -n "$MIHOMO_GOMEMLIMIT" ] || MIHOMO_GOMEMLIMIT="$recommended_mem"
+  [ -n "$MIHOMO_GOGC" ] || MIHOMO_GOGC="$recommended_gogc"
+  [ -n "$MIHOMO_GOMAXPROCS" ] || MIHOMO_GOMAXPROCS="$recommended_gomaxprocs"
+  [ -n "$MIHOMO_GODEBUG" ] || MIHOMO_GODEBUG="$MIHOMO_GODEBUG_DEFAULT"
 
   validate_runtime_tuning
   write_runtime_tuning
@@ -728,9 +697,26 @@ prompt_multi_user_feature() {
     return 0
   fi
 
-  ui_section "可选功能"
-  ui_prompt "是否安装多用户管理面板？仅首次安装时选择 [y/N]："
-  read -r enable_multi_user || true
+  if [ -n "$MIHOMO_MULTI_USER" ]; then
+    MIHOMO_MULTI_USER="$(bool_value "$MIHOMO_MULTI_USER")"
+    write_feature_settings
+    if [ "$MIHOMO_MULTI_USER" = "true" ]; then
+      : > "$USERS_DB"
+      chmod 600 "$USERS_DB"
+    fi
+    return 0
+  fi
+
+  enable_multi_user="n"
+  if [ -t 0 ]; then
+    ui_section "可选功能"
+    ui_prompt "是否安装多用户管理面板？仅首次安装时选择 [y/N]："
+    read -r enable_multi_user || true
+  elif [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
+    ui_section "可选功能"
+    ui_prompt "是否安装多用户管理面板？仅首次安装时选择 [y/N]："
+    read -r enable_multi_user </dev/tty || true
+  fi
   case "$enable_multi_user" in
     y|Y|yes|YES)
       MIHOMO_MULTI_USER="true"
@@ -1321,6 +1307,9 @@ EOF
       listener_cert_yaml="$(yaml_escape "$listener_value3")"
       listener_key_yaml="$(yaml_escape "$listener_value4")"
       listener_salamander_yaml="$(yaml_escape "$listener_value5")"
+      hy2_bw="$(hy2_bandwidth_pair "$listener_value6")"
+      hy2_up_mbps="${hy2_bw%%|*}"
+      hy2_down_mbps="${hy2_bw#*|}"
       cat <<EOF
   - name: "$listener_name_yaml"
     type: hysteria2
@@ -1330,8 +1319,8 @@ EOF
       "$listener_name_yaml": "$listener_password_yaml"
     certificate: "$listener_cert_yaml"
     private-key: "$listener_key_yaml"
-    up: ${HY2_UP_MBPS} Mbps
-    down: ${HY2_DOWN_MBPS} Mbps
+    up: ${hy2_up_mbps} Mbps
+    down: ${hy2_down_mbps} Mbps
 EOF
       if [ -n "$listener_salamander_yaml" ]; then
         cat <<EOF
@@ -1659,9 +1648,10 @@ restart_service() {
 
 install_core() {
   need_root
-  screen_title "一键安装 Mihomo 内核"
+  screen_title "自动安装 Mihomo 内核"
   detect_os
-  prompt_runtime_tuning
+  apply_optimal_runtime_tuning
+  ui_success "已自动配置最优运行参数：GOMEMLIMIT=$MIHOMO_GOMEMLIMIT，GOGC=$MIHOMO_GOGC，GOMAXPROCS=$MIHOMO_GOMAXPROCS，GODEBUG=$MIHOMO_GODEBUG"
   prompt_multi_user_feature
   ui_section "安装系统依赖"
   install_packages curl gzip openssl
@@ -1710,7 +1700,7 @@ install_core() {
 
 ensure_installed() {
   if [ ! -x "$BIN_PATH" ] || [ ! -f "$CONFIG_FILE" ]; then
-    red "mihomo 尚未安装，请先在菜单输入 4 安装内核。"
+    red "mihomo 尚未安装，请先运行安装脚本或直接执行 mh 完成自动安装。"
     exit 1
   fi
 }
@@ -2077,6 +2067,32 @@ sanitize_label() {
   sanitize_db_field "$1" | tr -d '/'
 }
 
+hy2_bandwidth_pair() {
+  bw_spec="${1:-}"
+  bw_up="$HY2_UP_MBPS"
+  bw_down="$HY2_DOWN_MBPS"
+  case "$bw_spec" in
+    *:*)
+      raw_up="${bw_spec%%:*}"
+      raw_down="${bw_spec#*:}"
+      case "$raw_up" in ''|*[!0-9]*) ;; *) [ "$raw_up" -ge 1 ] && bw_up="$raw_up" ;; esac
+      case "$raw_down" in ''|*[!0-9]*) ;; *) [ "$raw_down" -ge 1 ] && bw_down="$raw_down" ;; esac
+      ;;
+  esac
+  printf '%s|%s' "$bw_up" "$bw_down"
+}
+
+hy2_parse_bandwidth_mbps() {
+  bw_input="$(printf '%s' "${1:-}" | tr -d '[:space:]')"
+  bw_default="${2:-$HY2_UP_MBPS}"
+  [ -n "$bw_input" ] || { printf '%s' "$bw_default"; return 0; }
+  case "$bw_input" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$bw_input" -ge 1 ] || return 1
+  printf '%s' "$bw_input"
+}
+
 node_share_link() {
   proto="$1"
   node_name="$2"
@@ -2104,12 +2120,15 @@ node_share_link() {
       node_password="$(url_path "$value1")"
       sni="$(url_query "$value2")"
       salamander_password="$(url_query "$value5")"
+      hy2_bw="$(hy2_bandwidth_pair "$value6")"
+      hy2_up_mbps="${hy2_bw%%|*}"
+      hy2_down_mbps="${hy2_bw#*|}"
       if [ -n "$salamander_password" ]; then
         printf 'hysteria2://%s@%s:%s?insecure=1&sni=%s&upmbps=%s&downmbps=%s&obfs=salamander&obfs-password=%s#%s\n' \
-          "$node_password" "$server_host" "$node_port" "$sni" "$HY2_UP_MBPS" "$HY2_DOWN_MBPS" "$salamander_password" "$link_name"
+          "$node_password" "$server_host" "$node_port" "$sni" "$hy2_up_mbps" "$hy2_down_mbps" "$salamander_password" "$link_name"
       else
         printf 'hysteria2://%s@%s:%s?insecure=1&sni=%s&upmbps=%s&downmbps=%s#%s\n' \
-          "$node_password" "$server_host" "$node_port" "$sni" "$HY2_UP_MBPS" "$HY2_DOWN_MBPS" "$link_name"
+          "$node_password" "$server_host" "$node_port" "$sni" "$hy2_up_mbps" "$hy2_down_mbps" "$link_name"
       fi
       ;;
     anytls)
@@ -2209,6 +2228,18 @@ add_hysteria2_node() {
   [ -n "$node_password" ] || node_password="$default_password"
   node_password="$(printf '%s' "$node_password" | tr -cd 'A-Za-z0-9._~-')"
   [ -n "$node_password" ] || node_password="$default_password"
+  ui_prompt "请输入上行最大带宽 Mbps（默认 $HY2_UP_MBPS）："
+  read -r up_mbps_input || true
+  hy2_up_mbps="$(hy2_parse_bandwidth_mbps "$up_mbps_input" "$HY2_UP_MBPS")" || {
+    red "上行最大带宽必须是大于 0 的整数（单位 Mbps）。"
+    exit 1
+  }
+  ui_prompt "请输入下行最大带宽 Mbps（默认 $HY2_DOWN_MBPS）："
+  read -r down_mbps_input || true
+  hy2_down_mbps="$(hy2_parse_bandwidth_mbps "$down_mbps_input" "$HY2_DOWN_MBPS")" || {
+    red "下行最大带宽必须是大于 0 的整数（单位 Mbps）。"
+    exit 1
+  }
   ui_prompt "是否开启 Salamander 混淆？会增加 CPU 占用，低配机器建议关闭 [y/N]："
   read -r enable_salamander || true
   salamander_password=""
@@ -2220,9 +2251,10 @@ add_hysteria2_node() {
   cert_pair="$(ensure_tls_cert "$node_name" "$sni")" || exit 1
   cert_file="${cert_pair%%|*}"
   key_file="${cert_pair#*|}"
-  append_node "hysteria2|$node_name|$node_port|$node_password|$sni|$cert_file|$key_file|$salamander_password|"
+  hy2_bandwidth="${hy2_up_mbps}:${hy2_down_mbps}"
+  append_node "hysteria2|$node_name|$node_port|$node_password|$sni|$cert_file|$key_file|$salamander_password|$hy2_bandwidth"
   ui_success "Hysteria2 节点已生成并重启服务。"
-  print_node_link hysteria2 "$node_name" "$node_port" "$node_password" "$sni" "$cert_file" "$key_file" "$salamander_password" ""
+  print_node_link hysteria2 "$node_name" "$node_port" "$node_password" "$sni" "$cert_file" "$key_file" "$salamander_password" "$hy2_bandwidth"
 }
 
 add_anytls_node() {
@@ -3454,201 +3486,9 @@ apply_saved_runtime_service() {
   need_root
   ensure_installed
   detect_os
-  load_runtime_tuning
-  recommended="$(recommended_runtime)"
-  recommended_mem="${recommended%%|*}"
-  recommended_rest="${recommended#*|}"
-  recommended_gogc="${recommended_rest%%|*}"
-  recommended_gomaxprocs="${recommended_rest#*|}"
-  [ "$recommended_gomaxprocs" = "$recommended_rest" ] && recommended_gomaxprocs="$(effective_cpu_count)"
-
-  [ -n "$MIHOMO_GOMEMLIMIT" ] || MIHOMO_GOMEMLIMIT="$recommended_mem"
-  [ -n "$MIHOMO_GOGC" ] || MIHOMO_GOGC="$recommended_gogc"
-  [ -n "$MIHOMO_GOMAXPROCS" ] || MIHOMO_GOMAXPROCS="$recommended_gomaxprocs"
-  [ -n "$MIHOMO_GODEBUG" ] || MIHOMO_GODEBUG="$MIHOMO_GODEBUG_DEFAULT"
-
-  validate_runtime_tuning
-  write_runtime_tuning
+  apply_optimal_runtime_tuning
   apply_log_maintenance
   apply_runtime_service
-}
-
-performance_tuning_menu() {
-  need_root
-  ensure_installed
-  detect_os
-  load_runtime_tuning
-  recommended="$(recommended_runtime)"
-  recommended_mem="${recommended%%|*}"
-  recommended_rest="${recommended#*|}"
-  recommended_gogc="${recommended_rest%%|*}"
-  recommended_gomaxprocs="${recommended_rest#*|}"
-  [ "$recommended_gomaxprocs" = "$recommended_rest" ] && recommended_gomaxprocs="$(effective_cpu_count)"
-  current_mem="${MIHOMO_GOMEMLIMIT:-未设置}"
-  current_gogc="${MIHOMO_GOGC:-未设置}"
-  current_gomaxprocs="${MIHOMO_GOMAXPROCS:-未设置}"
-  current_godebug="${MIHOMO_GODEBUG:-$MIHOMO_GODEBUG_DEFAULT}"
-  detected_memory_mib="$(memory_limit_mib)"
-  case "$detected_memory_mib" in
-    ''|*[!0-9]*) detected_memory_text="未检测到" ;;
-    *) detected_memory_text="${detected_memory_mib}MiB" ;;
-  esac
-  cleanup_stats_mode=0
-  cpu_limit_text="未检测到严重限制"
-  cpu_milli="$(cpu_quota_milli | sed -n '1p')"
-  case "$cpu_milli" in
-    ''|*[!0-9]*)
-      ;;
-    *)
-      cpu_core_text="$(awk -v milli="$cpu_milli" 'BEGIN { printf "%.2f", milli / 1000 }')"
-      if [ "$cpu_milli" -lt 1000 ]; then
-        cpu_limit_text="约 ${cpu_core_text} 核，已按 CPU 受限容器优化"
-      else
-        cpu_limit_text="约 ${cpu_core_text} 核"
-      fi
-      ;;
-  esac
-
-  resource_gomaxprocs="$(cap_cpu_count "$recommended_gomaxprocs" 1)"
-  throughput_gomaxprocs="$recommended_gomaxprocs"
-  case "$detected_memory_mib" in
-    ''|*[!0-9]*)
-      case "${os_id:-}" in
-        alpine)
-          resource_mem="192MiB"
-          resource_gogc="175"
-          throughput_mem="256MiB"
-          throughput_gogc="175"
-          throughput_gomaxprocs="$(cap_cpu_count "$recommended_gomaxprocs" 2)"
-          ;;
-        *)
-          resource_mem="384MiB"
-          resource_gogc="200"
-          throughput_mem="512MiB"
-          throughput_gogc="200"
-          throughput_gomaxprocs="$(cap_cpu_count "$recommended_gomaxprocs" 2)"
-          ;;
-      esac
-      ;;
-    *)
-      resource_mem="$(memlimit_from_percent "$detected_memory_mib" 60 64 64 512)"
-      throughput_mem="$(memlimit_from_percent "$detected_memory_mib" 70 128 64 1024)"
-      if [ "$detected_memory_mib" -le 256 ]; then
-        resource_gogc="175"
-        throughput_gogc="150"
-        throughput_gomaxprocs="$(cap_cpu_count "$recommended_gomaxprocs" 1)"
-      elif [ "$detected_memory_mib" -le 512 ]; then
-        resource_gogc="200"
-        throughput_gogc="175"
-        throughput_gomaxprocs="$(cap_cpu_count "$recommended_gomaxprocs" 2)"
-      elif [ "$detected_memory_mib" -le 1024 ]; then
-        resource_gogc="225"
-        throughput_gogc="200"
-        throughput_gomaxprocs="$(cap_cpu_count "$recommended_gomaxprocs" 2)"
-      else
-        resource_gogc="250"
-        throughput_gogc="250"
-        throughput_gomaxprocs="$(cap_cpu_count "$recommended_gomaxprocs" 4)"
-      fi
-      ;;
-  esac
-  if cpu_quota_severely_limited; then
-    resource_gomaxprocs="$(cap_cpu_count "$recommended_gomaxprocs" 1)"
-    throughput_gomaxprocs="$(cap_cpu_count "$recommended_gomaxprocs" 1)"
-    [ "$resource_gogc" -lt 200 ] && resource_gogc="200"
-    [ "$throughput_gogc" -lt 175 ] && throughput_gogc="175"
-  fi
-
-  screen_title "性能优化菜单"
-  cat <<EOF
- 当前参数：GOMEMLIMIT=$current_mem  GOGC=$current_gogc  GOMAXPROCS=$current_gomaxprocs
- 当前 GODEBUG：$current_godebug
- 检测内存：$detected_memory_text
- CPU 配额：$cpu_limit_text
- 系统推荐：GOMEMLIMIT=$recommended_mem  GOGC=$recommended_gogc  GOMAXPROCS=$recommended_gomaxprocs
-${C_CYAN}----------------------------------------------------${C_RESET}
- ${C_GREEN}1.${C_RESET} 省资源稳连模式      GOMEMLIMIT=$resource_mem  GOGC=$resource_gogc  GOMAXPROCS=$resource_gomaxprocs
- ${C_GREEN}2.${C_RESET} 系统推荐模式        GOMEMLIMIT=$recommended_mem  GOGC=$recommended_gogc  GOMAXPROCS=$recommended_gomaxprocs
- ${C_GREEN}3.${C_RESET} 高吞吐/跑满带宽     GOMEMLIMIT=$throughput_mem  GOGC=$throughput_gogc  GOMAXPROCS=$throughput_gomaxprocs
- ${C_GREEN}4.${C_RESET} 自定义参数
- ${C_GREEN}0.${C_RESET} => 返回主菜单
-${C_CYAN}====================================================${C_RESET}
-EOF
-  ui_prompt "请输入数字选择 (0-4)："
-  read -r perf_choice || true
-
-  case "$perf_choice" in
-    1)
-      ui_warn "省资源稳连模式会限制 Go 调度线程、提高 GOGC，并关闭自动流量统计以降低 CPU。"
-      ui_prompt "确认应用省资源稳连模式？输入 y 确认："
-      read -r resource_confirm || true
-      case "$resource_confirm" in
-        y|Y|yes|YES) ;;
-        *)
-          ui_warn "已取消省资源稳连模式。"
-          return 0
-          ;;
-      esac
-      MIHOMO_GOMEMLIMIT="$resource_mem"
-      MIHOMO_GOGC="$resource_gogc"
-      MIHOMO_GOMAXPROCS="$resource_gomaxprocs"
-      cleanup_stats_mode=1
-      ;;
-    2)
-      MIHOMO_GOMEMLIMIT="$recommended_mem"
-      MIHOMO_GOGC="$recommended_gogc"
-      MIHOMO_GOMAXPROCS="$recommended_gomaxprocs"
-      ;;
-    3)
-      ui_warn "高吞吐/跑满带宽模式会关闭自动流量统计，并移除 iptables 统计规则以降低包路径开销。"
-      ui_warn "流量配额不会实时累计；再次执行 mh traffic 会重建统计规则。"
-      ui_prompt "确认应用高吞吐/跑满带宽模式？输入 y 确认："
-      read -r throughput_confirm || true
-      case "$throughput_confirm" in
-        y|Y|yes|YES) ;;
-        *)
-          ui_warn "已取消高吞吐/跑满带宽模式。"
-          return 0
-          ;;
-      esac
-      MIHOMO_GOMEMLIMIT="$throughput_mem"
-      MIHOMO_GOGC="$throughput_gogc"
-      MIHOMO_GOMAXPROCS="$throughput_gomaxprocs"
-      cleanup_stats_mode=1
-      ;;
-    4)
-      default_mem="${MIHOMO_GOMEMLIMIT:-$recommended_mem}"
-      default_gogc="${MIHOMO_GOGC:-$recommended_gogc}"
-      default_gomaxprocs="${MIHOMO_GOMAXPROCS:-$recommended_gomaxprocs}"
-      ui_prompt "请输入 GOMEMLIMIT（默认 $default_mem）："
-      read -r input_mem || true
-      MIHOMO_GOMEMLIMIT="${input_mem:-$default_mem}"
-      ui_prompt "请输入 GOGC（默认 $default_gogc）："
-      read -r input_gogc || true
-      MIHOMO_GOGC="${input_gogc:-$default_gogc}"
-      ui_prompt "请输入 GOMAXPROCS（默认 $default_gomaxprocs）："
-      read -r input_gomaxprocs || true
-      MIHOMO_GOMAXPROCS="${input_gomaxprocs:-$default_gomaxprocs}"
-      ;;
-    0)
-      ui_warn "已取消性能参数调整。"
-      return 0
-      ;;
-    *)
-      ui_error "无效选择。"
-      return 1
-      ;;
-  esac
-
-  validate_runtime_tuning
-  write_runtime_tuning
-  apply_runtime_service
-  if [ "$cleanup_stats_mode" = "1" ]; then
-    disable_traffic_auto_refresh >/dev/null 2>&1 || true
-    cleanup_user_traffic_rules >/dev/null 2>&1 || true
-    ui_success "已关闭自动流量统计并清理 iptables 统计规则，降低包路径 CPU 开销。"
-  fi
-  ui_success "性能参数已更新：GOMEMLIMIT=$MIHOMO_GOMEMLIMIT，GOGC=$MIHOMO_GOGC，GOMAXPROCS=$MIHOMO_GOMAXPROCS，GODEBUG=$MIHOMO_GODEBUG。"
 }
 
 ipv6_settings_menu() {
@@ -3783,11 +3623,11 @@ update_script() {
         if "$CLI_PATH" apply-runtime >/dev/null 2>&1; then
           ui_success "已重写服务运行参数并重启 Mihomo。"
         else
-          ui_warn "服务运行参数未自动应用，请手动执行 mh apply-runtime 或 mh 44。"
+          ui_warn "服务运行参数未自动应用，请手动执行 mh apply-runtime。"
         fi
         ;;
       *)
-        ui_warn "如本次更新包含运行参数或服务模板变化，请执行 mh apply-runtime 或 mh 44 后生效。"
+        ui_warn "如本次更新包含运行参数或服务模板变化，请执行 mh apply-runtime 后生效。"
         ;;
     esac
   fi
@@ -3829,16 +3669,21 @@ uninstall_all() {
 }
 
 menu() {
+  if [ ! -x "$BIN_PATH" ] || [ ! -f "$CONFIG_FILE" ]; then
+    install_core
+    pause
+  fi
+
   while true; do
     clear 2>/dev/null || true
     current_status="$(service_status_text)"
     multi_user_menu_line=""
-    menu_choices="0-9/33/44/66/88"
-    invalid_choices="0-9、33、44、66 或 88"
+    menu_choices="0-8/33/66/88"
+    invalid_choices="0-8、33、66 或 88"
     if multi_user_enabled; then
       multi_user_menu_line="   ${C_GREEN}77.${C_RESET} 多用户管理面板"
-      menu_choices="0-9/33/44/66/77/88"
-      invalid_choices="0-9、33、44、66、77 或 88"
+      menu_choices="0-8/33/66/77/88"
+      invalid_choices="0-8、33、66、77 或 88"
     fi
     
     cat <<EOF
@@ -3855,18 +3700,16 @@ ${C_CYAN}----------------------------------------------------${C_RESET}
    ${C_GREEN}3.${C_RESET} 删除特定节点
 
   ${C_YELLOW}[+] 核心管理${C_RESET}
-   ${C_GREEN}4.${C_RESET} 一键安装 Mihomo 内核
-   ${C_GREEN}5.${C_RESET} 更新管理脚本
-   ${C_GREEN}6.${C_RESET} 彻底卸载脚本
+   ${C_GREEN}4.${C_RESET} 更新管理脚本
+   ${C_GREEN}5.${C_RESET} 彻底卸载脚本
    
   ${C_YELLOW}[+] 服务运维${C_RESET}
-   ${C_GREEN}7.${C_RESET} 查看 YAML 配置文件
-   ${C_GREEN}8.${C_RESET} 重启 Mihomo 服务
-   ${C_GREEN}9.${C_RESET} 查看服务实时日志
+   ${C_GREEN}6.${C_RESET} 查看 YAML 配置文件
+   ${C_GREEN}7.${C_RESET} 重启 Mihomo 服务
+   ${C_GREEN}8.${C_RESET} 查看服务实时日志
 
   ${C_YELLOW}[+] 其他功能${C_RESET}
    ${C_GREEN}33.${C_RESET} 一键重命名所有节点
-   ${C_GREEN}44.${C_RESET} 性能优化菜单
     ${C_GREEN}66.${C_RESET} IPv6 支持设置
     ${C_GREEN}88.${C_RESET} 日志维护与清理
 $multi_user_menu_line
@@ -3881,14 +3724,12 @@ EOF
       1) add_node; pause ;;
       2) show_all_nodes; pause ;;
       3) delete_node; pause ;;
-      4) install_core; pause ;;
-      5) update_script; pause ;;
-      6) uninstall_all; pause ;;
-      7) show_config; pause ;;
-      8) need_root; ensure_installed; clear 2>/dev/null || true; ui_title "重启 Mihomo 服务"; restart_service; ui_success "服务已重启。"; pause ;;
-      9) show_logs ;;
+      4) update_script; pause ;;
+      5) uninstall_all; pause ;;
+      6) show_config; pause ;;
+      7) need_root; ensure_installed; clear 2>/dev/null || true; ui_title "重启 Mihomo 服务"; restart_service; ui_success "服务已重启。"; pause ;;
+      8) show_logs ;;
       33) rename_all_nodes; pause ;;
-      44) performance_tuning_menu; pause ;;
       66) ipv6_settings_menu; pause ;;
       88) log_maintenance_menu; pause ;;
       77)
@@ -3909,7 +3750,6 @@ if [ "${MH_LIB_ONLY:-0}" != "1" ]; then
     install) install_core ;;
     add) add_node ;;
     rename|rename-all|33) rename_all_nodes ;;
-    perf|performance|tune|44) performance_tuning_menu ;;
     apply-runtime|runtime-apply) apply_saved_runtime_service ;;
     ipv6|ip6|66) ipv6_settings_menu ;;
     traffic|usage) need_root; ensure_installed; update_user_traffic_from_connections ;;

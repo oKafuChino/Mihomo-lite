@@ -36,7 +36,6 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 * **🚀 自动调优**：初次安装自动按容器资源探测配置最优运行参数，并支持公网 IP 本地缓存。
 * **🧹 日志维护**：自动轮转 Mihomo 服务日志，单文件达到 10MiB 或每日轮转，保留 7 份压缩归档并限制总占用为 50MiB。
 * **🌐 IPv6 支持**：支持开启 IPv6 监听、IPv6 DNS 解析和 IPv6 节点分享地址。
-* **👥 多用户管理**：可在初次安装 Mihomo 内核时选择安装，支持用户独立端口、增删启停、到期时间、独立流量配额、手动/自动流量统计和用户专属订阅分发。
 * **📡 运行监控**：实时查看 Mihomo 运行日志。
 * **🔄 无缝升级**：支持一键拉取并更新管理脚本自身，更新后可自动重写服务运行参数。
 
@@ -57,8 +56,6 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 
 菜单输入 `9` 可查看 Mihomo 日志占用、重新生成日志轮转配置，并按需立即轮转和清理旧归档，不会重启 Mihomo 服务。
 
-如果初次安装脚本时选择启用多用户管理，菜单会显示 `12`。进入后可添加、查看、删除、启用/禁用用户，设置到期时间和流量配额，手动刷新用户流量统计，开启每 10 分钟自动刷新，并分发用户专属订阅；未启用时不会显示该入口，也不会创建多用户数据库。
-
 ---
 
 ## 📂 目录与服务架构
@@ -72,11 +69,6 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 | **配置主目录** | `/etc/mihomo/` | 存储运行所需的各项配置 |
 | **主配置文件** | `/etc/mihomo/config.yaml` | Mihomo 运行的源配置 |
 | **节点数据库** | `/etc/mihomo/nodes.db` | 本地化存储已生成的节点记录 |
-| **用户数据库** | `/etc/mihomo/users.db` | 仅启用多用户管理时创建 |
-| **流量快照** | `/etc/mihomo/traffic.db` | 记录活跃连接的上次统计快照 |
-| **流量规则版本** | `/etc/mihomo/traffic-rules.version` | 标记当前 iptables 统计规则格式，升级后自动重建旧规则 |
-| **自动刷新任务** | root crontab | 仅启用自动流量刷新时写入 |
-| **功能开关** | `/etc/mihomo/features.env` | 记录是否启用多用户管理 |
 | **运行参数** | `/etc/mihomo/runtime.env` | 存储 `GOMEMLIMIT`、`GOGC`、`GOMAXPROCS` 与 `GODEBUG` |
 | **网络参数** | `/etc/mihomo/network.env` | 存储 IPv6 开关和分享地址偏好 |
 | **公网 IP 缓存** | `/etc/mihomo/public.ip` | 缓存 IPv4 / IPv6 分享地址，默认 6 小时自动过期 |
@@ -117,25 +109,3 @@ MIHOMO_GOMEMLIMIT=384MiB MIHOMO_GOGC=150 MIHOMO_GOMAXPROCS=2 MIHOMO_GODEBUG=madv
 * 选择 `4`：手动写入分享 IP，适合 VPS 有多个 IPv6 或自动识别不准确的情况。
 
 开启 IPv6 后请确认 VPS、LXC 宿主机、防火墙和云厂商安全组均已放行对应端口的 IPv6 入站流量。
-
-### 👥 多用户管理说明
-
-多用户管理只能在初次安装时选择是否启用。未启用时，主菜单不会显示 `12`，也不会创建 `/etc/mihomo/users.db`。
-
-启用后，用户会绑定到已有节点。添加用户时可手动指定独立监听端口，也可直接回车自动分配；脚本会根据原节点参数渲染独立 listener：
-
-* VLESS + Reality / VLESS + WebSocket：为用户生成独立 UUID。
-* Hysteria2 / AnyTLS：为用户生成独立密码。
-* Shadowsocks 2022：按绑定节点加密方式为用户生成独立 Base64 密钥。
-* TUIC v5：为用户生成独立 UUID 与密码组合。
-* 到期、禁用和超出流量配额的用户会在重新渲染配置时自动从独立 listener 中排除。
-* 菜单 `12` -> `8` 会通过 iptables 按用户端口刷新流量统计，也可执行 `mh traffic`；开启 IPv6 监听时会同步使用 `ip6tables` 统计 IPv6 流量。
-* 第一次刷新会建立 `/etc/mihomo/traffic.db` 快照；后续刷新会按用户端口的实际协议统计入站和出站字节增量，Hysteria2 / TUIC v5 只挂 UDP 规则，VLESS / AnyTLS 只挂 TCP 规则，Shadowsocks 2022 同时挂 TCP 与 UDP 规则，减少低配容器的包路径 CPU 开销。
-* 手动刷新流量统计只在用户达到流量配额、需要移除 listener 时才会重载服务。
-* 用户端口、启停状态、到期/配额或用户列表变化时，脚本会重建 iptables 统计规则并重置流量快照，已累计的 `used_bytes` 不会被清零。
-* 该方案不再依赖 Mihomo `/connections` 是否返回用户字段。LXC 容器需要具备 iptables / ip6tables / NET_ADMIN 权限，否则只能管理用户，无法读取端口流量计数。
-* 菜单 `12` -> `9` 可重置指定用户的已用流量，便于测试配额。
-* 菜单 `12` -> `10` 可输出指定用户的单节点链接和 Base64 订阅，也可执行 `mh sub-user`。
-* 菜单 `12` -> `11` 可修改指定用户的独立监听端口。
-* 菜单 `12` -> `12` 可启用或关闭每 10 分钟自动刷新流量统计，也可执行 `mh traffic-cron`；自动任务通过 root crontab 调用 `mh traffic-auto`，并使用轻量锁避免刷新重叠。
-* 自动刷新只记录用量，不会在后台主动重启 Mihomo；需要立即执行超额用户限制时，手动运行 `mh traffic` 或在面板执行 `12` -> `7`。

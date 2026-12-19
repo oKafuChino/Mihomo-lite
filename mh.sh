@@ -9,15 +9,6 @@ CLI_PATH="/usr/local/bin/mh"
 CONFIG_DIR="/etc/mihomo"
 CONFIG_FILE="$CONFIG_DIR/config.yaml"
 NODES_DB="$CONFIG_DIR/nodes.db"
-USERS_DB="$CONFIG_DIR/users.db"
-TRAFFIC_DB="$CONFIG_DIR/traffic.db"
-TRAFFIC_RULES_VERSION_FILE="$CONFIG_DIR/traffic-rules.version"
-TRAFFIC_RULES_VERSION="2"
-TRAFFIC_CHAIN="MIHOMO_LITE_USERS"
-TRAFFIC_CHAIN_IN="${TRAFFIC_CHAIN}_IN"
-TRAFFIC_CHAIN_OUT="${TRAFFIC_CHAIN}_OUT"
-TRAFFIC_CRON_MARK="mihomo-lite-traffic-auto"
-TRAFFIC_LOCK_DIR="$CONFIG_DIR/traffic.lock"
 PUBLIC_IP_CACHE_TTL="${MIHOMO_PUBLIC_IP_CACHE_TTL:-21600}"
 LOG_DIR="${MH_LOG_DIR:-/var/log/mihomo}"
 SERVICE_NAME="mihomo"
@@ -28,8 +19,6 @@ LOG_ROTATE_COUNT=7
 LOG_TOTAL_MAX_KIB="${MH_LOG_TOTAL_MAX_KIB:-51200}"
 RUNTIME_ENV_FILE="$CONFIG_DIR/runtime.env"
 NETWORK_ENV_FILE="$CONFIG_DIR/network.env"
-FEATURES_ENV_FILE="$CONFIG_DIR/features.env"
-MULTI_USER_FLAG="$CONFIG_DIR/multi-user.enabled"
 PUBLIC_IP_CACHE_FILE="$CONFIG_DIR/public.ip"
 MIHOMO_GOMEMLIMIT="${MIHOMO_GOMEMLIMIT:-}"
 MIHOMO_GOGC="${MIHOMO_GOGC:-}"
@@ -38,7 +27,6 @@ MIHOMO_GODEBUG_DEFAULT="madvdontneed=1"
 MIHOMO_GODEBUG="${MIHOMO_GODEBUG:-}"
 MIHOMO_IPV6="${MIHOMO_IPV6:-}"
 MIHOMO_PREFER_IPV6="${MIHOMO_PREFER_IPV6:-}"
-MIHOMO_MULTI_USER="${MIHOMO_MULTI_USER:-}"
 HY2_UP_MBPS=10000
 HY2_DOWN_MBPS=10000
 SUPPORTED_PROTO_RE='^(vless-reality|hysteria2|anytls|vless-ws|ss2022|tuicv5)$'
@@ -171,11 +159,6 @@ node_count() {
   awk -F'|' -v re="$SUPPORTED_PROTO_RE" '$1 ~ re { c++ } END { printf "%d", c + 0 }' "$NODES_DB" 2>/dev/null
 }
 
-user_count() {
-  [ -s "$USERS_DB" ] || { printf '0'; return 0; }
-  awk -F'|' 'NF >= 9 { c++ } END { printf "%d", c + 0 }' "$USERS_DB" 2>/dev/null
-}
-
 install_packages() {
   if command -v apk >/dev/null 2>&1; then
     apk add --no-cache ca-certificates "$@" </dev/null
@@ -194,41 +177,6 @@ install_packages() {
 
 ensure_curl() {
   command -v curl >/dev/null 2>&1 || install_packages curl
-}
-
-ensure_cron_service() {
-  manager="$(service_manager)"
-  if command -v crontab >/dev/null 2>&1; then
-    :
-  elif command -v apk >/dev/null 2>&1; then
-    install_packages dcron
-  elif command -v apt-get >/dev/null 2>&1; then
-    install_packages cron
-  else
-    ui_error "未找到 crontab，且无法自动安装 cron。"
-    return 1
-  fi
-
-  case "$manager" in
-    systemd)
-      if systemctl list-unit-files cron.service >/dev/null 2>&1; then
-        systemctl enable --now cron >/dev/null 2>&1 || true
-      elif systemctl list-unit-files crond.service >/dev/null 2>&1; then
-        systemctl enable --now crond >/dev/null 2>&1 || true
-      fi
-      ;;
-    openrc)
-      if command -v rc-service >/dev/null 2>&1; then
-        rc-update add crond default >/dev/null 2>&1 || true
-        rc-service crond start >/dev/null 2>&1 || true
-      fi
-      ;;
-  esac
-
-  command -v crontab >/dev/null 2>&1 || {
-    ui_error "crontab 仍不可用，无法启用自动刷新。"
-    return 1
-  }
 }
 
 make_temp() {
@@ -670,189 +618,8 @@ listener_address() {
   fi
 }
 
-load_feature_settings() {
-  if [ -r "$FEATURES_ENV_FILE" ]; then
-    while IFS='=' read -r feature_key feature_value; do
-      case "$feature_key" in
-        MULTI_USER_ENABLED)
-          [ -n "$MIHOMO_MULTI_USER" ] || MIHOMO_MULTI_USER="$feature_value"
-          ;;
-      esac
-    done < "$FEATURES_ENV_FILE"
-  fi
-
-  if [ -f "$MULTI_USER_FLAG" ]; then
-    MIHOMO_MULTI_USER="true"
-  else
-    MIHOMO_MULTI_USER="$(bool_value "${MIHOMO_MULTI_USER:-false}")"
-  fi
-}
-
-write_feature_settings() {
-  mkdir -p "$CONFIG_DIR"
-  {
-    printf 'MULTI_USER_ENABLED=%s\n' "$MIHOMO_MULTI_USER"
-  } > "$FEATURES_ENV_FILE"
-  chmod 600 "$FEATURES_ENV_FILE"
-
-  if [ "$MIHOMO_MULTI_USER" = "true" ]; then
-    : > "$MULTI_USER_FLAG"
-    chmod 600 "$MULTI_USER_FLAG"
-  else
-    rm -f "$MULTI_USER_FLAG"
-  fi
-}
-
-multi_user_enabled() {
-  load_feature_settings
-  [ "$MIHOMO_MULTI_USER" = "true" ]
-}
-
-prompt_multi_user_feature() {
-  if [ -x "$BIN_PATH" ] || [ -f "$CONFIG_FILE" ]; then
-    load_feature_settings
-    return 0
-  fi
-
-  if [ -f "$FEATURES_ENV_FILE" ] || [ -f "$MULTI_USER_FLAG" ]; then
-    load_feature_settings
-    return 0
-  fi
-
-  if [ -n "$MIHOMO_MULTI_USER" ]; then
-    MIHOMO_MULTI_USER="$(bool_value "$MIHOMO_MULTI_USER")"
-    write_feature_settings
-    if [ "$MIHOMO_MULTI_USER" = "true" ]; then
-      : > "$USERS_DB"
-      chmod 600 "$USERS_DB"
-    fi
-    return 0
-  fi
-
-  enable_multi_user="n"
-  if [ -t 0 ]; then
-    ui_section "可选功能"
-    ui_prompt "是否安装多用户管理面板？仅首次安装时选择 [y/N]："
-    read -r enable_multi_user || true
-  elif [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
-    ui_section "可选功能"
-    ui_prompt "是否安装多用户管理面板？仅首次安装时选择 [y/N]："
-    read -r enable_multi_user </dev/tty || true
-  fi
-  enable_multi_user="$(printf '%s' "${enable_multi_user:-}" | tr -d '\r[:space:]')"
-  case "$enable_multi_user" in
-    y|Y|yes|YES)
-      MIHOMO_MULTI_USER="true"
-      write_feature_settings
-      : > "$USERS_DB"
-      chmod 600 "$USERS_DB"
-      ui_success "多用户管理面板已启用。"
-      ;;
-    *)
-      MIHOMO_MULTI_USER="false"
-      write_feature_settings
-      ui_warn "未启用多用户管理面板，主菜单不会显示多用户入口。"
-      ;;
-  esac
-}
-
-ensure_multi_user_enabled() {
-  if ! multi_user_enabled; then
-    ui_error "多用户管理未启用。该功能只能在初次安装 Mihomo 内核时选择安装。"
-    exit 1
-  fi
-  [ -f "$USERS_DB" ] || : > "$USERS_DB"
-  chmod 600 "$USERS_DB"
-}
-
-today_ymd() {
-  date +%Y-%m-%d
-}
-
-date_to_epoch() {
-  input_date="$1"
-  date -d "$input_date" +%s 2>/dev/null || date -j -f "%Y-%m-%d" "$input_date" +%s 2>/dev/null || printf ''
-}
-
-is_valid_date() {
-  case "$1" in
-    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
-    *) return 1 ;;
-  esac
-  [ -n "$(date_to_epoch "$1")" ]
-}
-
-is_user_active() {
-  user_enabled="$1"
-  user_expire="$2"
-  user_quota="${3:-0}"
-  user_used="${4:-0}"
-  [ "$user_enabled" = "1" ] || return 1
-
-  case "$user_quota" in ''|*[!0-9]*) user_quota=0 ;; esac
-  case "$user_used" in ''|*[!0-9]*) user_used=0 ;; esac
-  if [ "$user_quota" != "0" ] && awk -v used="$user_used" -v quota="$user_quota" 'BEGIN { exit used >= quota ? 0 : 1 }'; then
-    return 1
-  fi
-
-  [ -n "$user_expire" ] || return 0
-  today_epoch="$(date_to_epoch "$(today_ymd)")"
-  expire_epoch="$(date_to_epoch "$user_expire")"
-  [ -n "$today_epoch" ] && [ -n "$expire_epoch" ] || return 1
-  [ "$expire_epoch" -ge "$today_epoch" ]
-}
-
-quota_exceeded_user_count() {
-  [ -s "$USERS_DB" ] || {
-    printf '0\n'
-    return 0
-  }
-  awk -F'|' '
-    NF >= 9 {
-      quota = $6 + 0
-      used = $7 + 0
-      if ($8 == "1" && quota > 0 && used >= quota) count++
-    }
-    END { print count + 0 }
-  ' "$USERS_DB"
-}
-
-format_bytes() {
-  bytes="${1:-0}"
-  case "$bytes" in
-    ''|*[!0-9]*) bytes=0 ;;
-  esac
-  awk -v b="$bytes" 'BEGIN {
-    if (b >= 1073741824) printf "%.2fGiB", b / 1073741824;
-    else if (b >= 1048576) printf "%.2fMiB", b / 1048576;
-    else if (b >= 1024) printf "%.2fKiB", b / 1024;
-    else printf "%dB", b;
-  }'
-}
-
-quota_to_bytes() {
-  quota_value="$1"
-  case "$quota_value" in
-    ''|0) printf '0'; return 0 ;;
-    *[!0-9GgMmKk]*)
-      return 1
-      ;;
-  esac
-  printf '%s\n' "$quota_value" | awk '
-    /^[0-9]+$/ { print $1; exit 0 }
-    /^[0-9]+[Gg]$/ { sub(/[Gg]$/, ""); printf "%.0f\n", $1 * 1024 * 1024 * 1024; exit 0 }
-    /^[0-9]+[Mm]$/ { sub(/[Mm]$/, ""); printf "%.0f\n", $1 * 1024 * 1024; exit 0 }
-    /^[0-9]+[Kk]$/ { sub(/[Kk]$/, ""); printf "%.0f\n", $1 * 1024; exit 0 }
-    { exit 1 }
-  '
-}
-
 sanitize_db_field() {
   printf '%s' "$1" | tr -d '|\r\n'
-}
-
-sanitize_user_field() {
-  sanitize_db_field "$1"
 }
 
 sanitize_sni_field() {
@@ -863,71 +630,11 @@ yaml_escape() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
-user_name_exists() {
-  user_name="$1"
-  [ -s "$USERS_DB" ] || return 1
-  awk -F'|' -v n="$user_name" '$1 == n { found = 1 } END { exit found ? 0 : 1 }' "$USERS_DB"
-}
-
 is_supported_proto() {
   case "${1:-}" in
     vless-reality|hysteria2|anytls|vless-ws|ss2022|tuicv5) return 0 ;;
     *) return 1 ;;
   esac
-}
-
-node_record_by_index() {
-  node_index="$1"
-  awk -F'|' -v n="$node_index" -v re="$SUPPORTED_PROTO_RE" '
-    $1 ~ re {
-      i++
-      if (i == n) { print; exit }
-    }
-  ' "$NODES_DB"
-}
-
-user_record_by_index() {
-  user_index="$1"
-  awk -F'|' -v n="$user_index" '
-    NF >= 9 {
-      i++
-      if (i == n) { print; exit }
-    }
-  ' "$USERS_DB"
-}
-
-node_record_by_name_proto() {
-  lookup_name="$1"
-  lookup_proto="$2"
-  awk -F'|' -v name="$lookup_name" -v proto="$lookup_proto" '
-    $1 == proto && $2 == name { print; exit }
-  ' "$NODES_DB"
-}
-
-ensure_user_ports() {
-  [ "$MIHOMO_MULTI_USER" = "true" ] || return 0
-  [ -s "$USERS_DB" ] || return 0
-
-  tmp_file="$(make_temp "$CONFIG_DIR/users.XXXXXX")"
-  changed=0
-  while IFS='|' read -r user_name user_node user_proto user_credential user_expire user_quota user_used user_enabled user_created user_note user_port user_extra; do
-    [ -n "$user_name" ] || continue
-    case "${user_port:-}" in
-      ''|*[!0-9]*)
-        user_port="$(unique_port)"
-        changed=1
-        ;;
-    esac
-    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-      "$user_name" "$user_node" "$user_proto" "$user_credential" "$user_expire" "$user_quota" "${user_used:-0}" "${user_enabled:-1}" "$user_created" "$user_note" "$user_port" "${user_extra:-}"
-  done < "$USERS_DB" > "$tmp_file"
-
-  if [ "$changed" = "1" ]; then
-    mv "$tmp_file" "$USERS_DB"
-    chmod 600 "$USERS_DB"
-  else
-    rm -f "$tmp_file"
-  fi
 }
 
 detect_arch() {
@@ -1441,39 +1148,9 @@ EOF
   esac
 }
 
-render_user_listener() {
-  render_user_name="$1"
-  render_user_node="$2"
-  render_user_proto="$3"
-  render_user_credential="$4"
-  render_user_port="$5"
-  render_listen_address="$6"
-
-  render_node_record="$(node_record_by_name_proto "$render_user_node" "$render_user_proto")"
-  [ -n "$render_node_record" ] || return 0
-
-  IFS='|' read -r render_proto render_node_name render_node_port render_value1 render_value2 render_value3 render_value4 render_value5 render_value6 <<EOF
-$render_node_record
-EOF
-  render_listener_block "$render_user_proto" "$render_user_name" "$render_user_port" "$render_listen_address" "$render_user_credential" "$render_value2" "$render_value3" "$render_value4" "$render_value5" "$render_value6"
-}
-
-render_user_listeners() {
-  [ "$MIHOMO_MULTI_USER" = "true" ] || return 0
-  [ -s "$USERS_DB" ] || return 0
-  while IFS='|' read -r user_name user_node user_proto user_credential user_expire user_quota user_used user_enabled user_created user_note user_port user_extra; do
-    [ -n "$user_name" ] || continue
-    [ -n "${user_port:-}" ] || continue
-    is_user_active "$user_enabled" "$user_expire" "$user_quota" "$user_used" || continue
-    render_user_listener "$user_name" "$user_node" "$user_proto" "$user_credential" "$user_port" "$cfg_listen_address"
-  done < "$USERS_DB"
-}
-
 render_config() {
   mkdir -p "$CONFIG_DIR" "$LOG_DIR"
   load_network_settings
-  load_feature_settings
-  ensure_user_ports
   cfg_ipv6="$MIHOMO_IPV6"
   cfg_listen_address="$(listener_address)"
   tmp_file="$(make_temp "$CONFIG_DIR/config.XXXXXX")"
@@ -1520,7 +1197,6 @@ EOF
       [ -n "$cfg_proto" ] || continue
       render_listener_block "$cfg_proto" "$cfg_node_name" "$cfg_node_port" "$cfg_listen_address" "$cfg_value1" "$cfg_value2" "$cfg_value3" "$cfg_value4" "$cfg_value5" "$cfg_value6" >> "$tmp_file"
     done < "$NODES_DB"
-    render_user_listeners >> "$tmp_file"
   else
     printf 'listeners: []\n' >> "$tmp_file"
   fi
@@ -1693,7 +1369,6 @@ install_core() {
   detect_os
   apply_optimal_runtime_tuning
   ui_success "已自动配置最优运行参数：GOMEMLIMIT=$MIHOMO_GOMEMLIMIT，GOGC=$MIHOMO_GOGC，GOMAXPROCS=$MIHOMO_GOMAXPROCS，GODEBUG=$MIHOMO_GODEBUG"
-  prompt_multi_user_feature
   missing_pkgs=""
   command -v curl >/dev/null 2>&1 || missing_pkgs="$missing_pkgs curl"
   command -v gzip >/dev/null 2>&1 || missing_pkgs="$missing_pkgs gzip"
@@ -1736,10 +1411,6 @@ install_core() {
 
   [ -f "$NODES_DB" ] || : > "$NODES_DB"
   chmod 600 "$NODES_DB"
-  if multi_user_enabled; then
-    [ -f "$USERS_DB" ] || : > "$USERS_DB"
-    chmod 600 "$USERS_DB"
-  fi
   render_config
 
   ui_section "启动 Mihomo 服务"
@@ -1775,238 +1446,12 @@ node_name_exists() {
 
 port_in_use() {
   port="$1"
-  if awk -F'|' -v p="$port" -v re="$SUPPORTED_PROTO_RE" '
+  awk -F'|' -v p="$port" -v re="$SUPPORTED_PROTO_RE" '
     $1 ~ re {
       if ($3 == p) found = 1
     }
     END { exit found ? 0 : 1 }
-  ' "$NODES_DB" 2>/dev/null; then
-    return 0
-  fi
-
-  [ -s "$USERS_DB" ] || return 1
-  awk -F'|' -v p="$port" '
-    NF >= 11 && $11 == p { found = 1 }
-    END { exit found ? 0 : 1 }
-  ' "$USERS_DB" 2>/dev/null
-}
-
-remove_users_for_node() {
-  removed_node="$1"
-  [ -s "$USERS_DB" ] || return 0
-  tmp_file="$(make_temp "$CONFIG_DIR/users.XXXXXX")"
-  awk -F'|' -v node="$removed_node" 'BEGIN { OFS = FS } NF >= 9 && $2 == node { next } { print }' "$USERS_DB" > "$tmp_file"
-  mv "$tmp_file" "$USERS_DB"
-  chmod 600 "$USERS_DB"
-  reset_user_traffic_snapshot 2>/dev/null || true
-}
-
-ensure_iptables() {
-  command -v iptables >/dev/null 2>&1 || install_packages iptables
-  if traffic_ipv6_enabled && ! command -v ip6tables >/dev/null 2>&1; then
-    install_packages iptables
-  fi
-}
-
-iptables_cmd() {
-  if command -v iptables >/dev/null 2>&1; then
-    printf 'iptables'
-    return 0
-  fi
-  return 1
-}
-
-ip6tables_cmd() {
-  if command -v ip6tables >/dev/null 2>&1; then
-    printf 'ip6tables'
-    return 0
-  fi
-  return 1
-}
-
-traffic_ipv6_enabled() {
-  load_network_settings
-  [ "$MIHOMO_IPV6" = "true" ]
-}
-
-traffic_rules_current() {
-  [ -r "$TRAFFIC_RULES_VERSION_FILE" ] || return 1
-  read -r traffic_rules_version < "$TRAFFIC_RULES_VERSION_FILE" || return 1
-  [ "$traffic_rules_version" = "$TRAFFIC_RULES_VERSION" ]
-}
-
-setup_user_traffic_rules_for_cmd() {
-  traffic_fw="$1"
-  traffic_family="$2"
-
-  "$traffic_fw" -N "$TRAFFIC_CHAIN_IN" 2>/dev/null || true
-  "$traffic_fw" -N "$TRAFFIC_CHAIN_OUT" 2>/dev/null || true
-  "$traffic_fw" -F "$TRAFFIC_CHAIN_IN" 2>/dev/null || {
-    ui_error "无法写入 $traffic_family 统计链。LXC 容器可能缺少 NET_ADMIN 权限。"
-    return 1
-  }
-  "$traffic_fw" -F "$TRAFFIC_CHAIN_OUT" 2>/dev/null || {
-    ui_error "无法写入 $traffic_family 统计链。LXC 容器可能缺少 NET_ADMIN 权限。"
-    return 1
-  }
-  "$traffic_fw" -C INPUT -j "$TRAFFIC_CHAIN_IN" 2>/dev/null || "$traffic_fw" -I INPUT 1 -j "$TRAFFIC_CHAIN_IN" 2>/dev/null || {
-    ui_error "无法挂载 $traffic_family 入站统计链。请检查容器权限。"
-    return 1
-  }
-  "$traffic_fw" -C OUTPUT -j "$TRAFFIC_CHAIN_OUT" 2>/dev/null || "$traffic_fw" -I OUTPUT 1 -j "$TRAFFIC_CHAIN_OUT" 2>/dev/null || {
-    ui_error "无法挂载 $traffic_family 出站统计链。请检查容器权限。"
-    return 1
-  }
-}
-
-append_user_traffic_rules_for_cmd() {
-  traffic_fw="$1"
-  [ -s "$USERS_DB" ] || return 0
-  while IFS='|' read -r user_name user_node user_proto user_credential user_expire user_quota user_used user_enabled user_created user_note user_port user_extra; do
-    [ -n "$user_name" ] || continue
-    case "${user_port:-}" in ''|*[!0-9]*) continue ;; esac
-    is_user_active "$user_enabled" "$user_expire" "$user_quota" "$user_used" || continue
-    case "$user_proto" in
-      hysteria2|tuicv5)
-        "$traffic_fw" -A "$TRAFFIC_CHAIN_IN" -p udp --dport "$user_port" 2>/dev/null || true
-        "$traffic_fw" -A "$TRAFFIC_CHAIN_OUT" -p udp --sport "$user_port" 2>/dev/null || true
-        ;;
-      vless-reality|vless-ws|anytls)
-        "$traffic_fw" -A "$TRAFFIC_CHAIN_IN" -p tcp --dport "$user_port" 2>/dev/null || true
-        "$traffic_fw" -A "$TRAFFIC_CHAIN_OUT" -p tcp --sport "$user_port" 2>/dev/null || true
-        ;;
-      ss2022|*)
-        "$traffic_fw" -A "$TRAFFIC_CHAIN_IN" -p tcp --dport "$user_port" 2>/dev/null || true
-        "$traffic_fw" -A "$TRAFFIC_CHAIN_IN" -p udp --dport "$user_port" 2>/dev/null || true
-        "$traffic_fw" -A "$TRAFFIC_CHAIN_OUT" -p tcp --sport "$user_port" 2>/dev/null || true
-        "$traffic_fw" -A "$TRAFFIC_CHAIN_OUT" -p udp --sport "$user_port" 2>/dev/null || true
-        ;;
-    esac
-  done < "$USERS_DB"
-}
-
-traffic_counter_lines_for_cmd() {
-  traffic_fw="$1"
-  "$traffic_fw" -x -v -n -L "$TRAFFIC_CHAIN_IN" 2>/dev/null | awk '
-    $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
-      bytes = $2 + 0
-      port = ""
-      for (i = 1; i <= NF; i++) {
-        if ($i == "dpt:" && (i + 1) <= NF) port = $(i + 1)
-        else if ($i ~ /^dpt:[0-9]+$/) { port = $i; sub(/^dpt:/, "", port) }
-      }
-      if (port != "") print port "|" bytes
-    }'
-  "$traffic_fw" -x -v -n -L "$TRAFFIC_CHAIN_OUT" 2>/dev/null | awk '
-    $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
-      bytes = $2 + 0
-      port = ""
-      for (i = 1; i <= NF; i++) {
-        if ($i == "spt:" && (i + 1) <= NF) port = $(i + 1)
-        else if ($i ~ /^spt:[0-9]+$/) { port = $i; sub(/^spt:/, "", port) }
-      }
-      if (port != "") print port "|" bytes
-    }'
-}
-
-cleanup_user_traffic_rules_for_cmd() {
-  traffic_fw="$1"
-  while "$traffic_fw" -C INPUT -j "$TRAFFIC_CHAIN_IN" >/dev/null 2>&1; do
-    "$traffic_fw" -D INPUT -j "$TRAFFIC_CHAIN_IN" >/dev/null 2>&1 || break
-  done
-  while "$traffic_fw" -C OUTPUT -j "$TRAFFIC_CHAIN_OUT" >/dev/null 2>&1; do
-    "$traffic_fw" -D OUTPUT -j "$TRAFFIC_CHAIN_OUT" >/dev/null 2>&1 || break
-  done
-  "$traffic_fw" -F "$TRAFFIC_CHAIN_IN" >/dev/null 2>&1 || true
-  "$traffic_fw" -F "$TRAFFIC_CHAIN_OUT" >/dev/null 2>&1 || true
-  "$traffic_fw" -X "$TRAFFIC_CHAIN_IN" >/dev/null 2>&1 || true
-  "$traffic_fw" -X "$TRAFFIC_CHAIN_OUT" >/dev/null 2>&1 || true
-}
-
-reset_user_traffic_snapshot() {
-  tmp_file="$(make_temp "$CONFIG_DIR/traffic.XXXXXX")"
-  if [ -s "$USERS_DB" ]; then
-    while IFS='|' read -r user_name user_node user_proto user_credential user_expire user_quota user_used user_enabled user_created user_note user_port user_extra; do
-      [ -n "$user_name" ] || continue
-      case "${user_port:-}" in ''|*[!0-9]*) continue ;; esac
-      is_user_active "$user_enabled" "$user_expire" "$user_quota" "$user_used" || continue
-      printf '%s|0\n' "$user_port"
-    done < "$USERS_DB" > "$tmp_file"
-  else
-    : > "$tmp_file"
-  fi
-  mv "$tmp_file" "$TRAFFIC_DB"
-  chmod 600 "$TRAFFIC_DB"
-}
-
-refresh_user_traffic_rules() {
-  ensure_multi_user_enabled
-  ensure_user_ports
-  ensure_iptables
-  ipt="$(iptables_cmd)" || {
-    ui_error "未找到 iptables，无法启用 IPv4 端口级流量统计。"
-    return 1
-  }
-  ip6t=""
-  if traffic_ipv6_enabled; then
-    ip6t="$(ip6tables_cmd)" || {
-      ui_error "IPv6 已开启，但未找到 ip6tables，无法统计 IPv6 用户流量。"
-      return 1
-    }
-  fi
-
-  setup_user_traffic_rules_for_cmd "$ipt" "IPv4" || return 1
-
-  if [ -n "$ip6t" ]; then
-    setup_user_traffic_rules_for_cmd "$ip6t" "IPv6" || return 1
-  fi
-
-  append_user_traffic_rules_for_cmd "$ipt"
-  if [ -n "$ip6t" ]; then
-    append_user_traffic_rules_for_cmd "$ip6t"
-  fi
-  reset_user_traffic_snapshot
-  printf '%s\n' "$TRAFFIC_RULES_VERSION" > "$TRAFFIC_RULES_VERSION_FILE"
-  chmod 600 "$TRAFFIC_RULES_VERSION_FILE"
-}
-
-refresh_user_traffic_rules_if_available() {
-  command -v iptables >/dev/null 2>&1 || return 0
-  refresh_user_traffic_rules
-}
-
-ensure_user_traffic_rules_ready() {
-  ensure_iptables
-  ipt="$(iptables_cmd)" || return 1
-  if ! traffic_rules_current; then
-    refresh_user_traffic_rules
-    return $?
-  fi
-  if ! "$ipt" -L "$TRAFFIC_CHAIN_IN" >/dev/null 2>&1 || ! "$ipt" -L "$TRAFFIC_CHAIN_OUT" >/dev/null 2>&1; then
-    refresh_user_traffic_rules
-    return $?
-  fi
-  "$ipt" -C INPUT -j "$TRAFFIC_CHAIN_IN" 2>/dev/null || "$ipt" -I INPUT 1 -j "$TRAFFIC_CHAIN_IN" 2>/dev/null || return 1
-  "$ipt" -C OUTPUT -j "$TRAFFIC_CHAIN_OUT" 2>/dev/null || "$ipt" -I OUTPUT 1 -j "$TRAFFIC_CHAIN_OUT" 2>/dev/null || return 1
-  if traffic_ipv6_enabled; then
-    ip6t="$(ip6tables_cmd)" || return 1
-    if ! "$ip6t" -L "$TRAFFIC_CHAIN_IN" >/dev/null 2>&1 || ! "$ip6t" -L "$TRAFFIC_CHAIN_OUT" >/dev/null 2>&1; then
-      refresh_user_traffic_rules
-      return $?
-    fi
-    "$ip6t" -C INPUT -j "$TRAFFIC_CHAIN_IN" 2>/dev/null || "$ip6t" -I INPUT 1 -j "$TRAFFIC_CHAIN_IN" 2>/dev/null || return 1
-    "$ip6t" -C OUTPUT -j "$TRAFFIC_CHAIN_OUT" 2>/dev/null || "$ip6t" -I OUTPUT 1 -j "$TRAFFIC_CHAIN_OUT" 2>/dev/null || return 1
-  fi
-}
-
-cleanup_user_traffic_rules() {
-  if command -v iptables >/dev/null 2>&1; then
-    ipt="$(iptables_cmd)" && cleanup_user_traffic_rules_for_cmd "$ipt"
-  fi
-  if command -v ip6tables >/dev/null 2>&1; then
-    ip6t="$(ip6tables_cmd)" && cleanup_user_traffic_rules_for_cmd "$ip6t"
-  fi
-  rm -f "$TRAFFIC_RULES_VERSION_FILE"
+  ' "$NODES_DB" 2>/dev/null
 }
 
 prompt_node_name() {
@@ -2059,20 +1504,6 @@ append_node() {
   chmod 600 "$NODES_DB"
   render_config
   restart_service
-}
-
-unique_port() {
-  while true; do
-    port="$(random_port)"
-    case " ${RESERVED_PORTS:-} " in
-      *" $port "*) continue ;;
-    esac
-    if ! port_in_use "$port"; then
-      RESERVED_PORTS="${RESERVED_PORTS:-} $port"
-      printf '%s' "$port"
-      return 0
-    fi
-  done
 }
 
 country_profile() {
@@ -2483,24 +1914,6 @@ rename_all_nodes() {
 
   mv "$tmp_file" "$NODES_DB"
   chmod 600 "$NODES_DB"
-  if [ -s "$USERS_DB" ]; then
-    users_tmp_file="$(make_temp "$CONFIG_DIR/users.XXXXXX")"
-    awk -F'|' '
-      BEGIN { OFS = FS }
-      NR == FNR {
-        key = $1 "|" $2
-        renamed[key] = $3
-        next
-      }
-      NF >= 9 {
-        key = $3 "|" $2
-        if (key in renamed) $2 = renamed[key]
-      }
-      { print }
-    ' "$rename_map_file" "$USERS_DB" > "$users_tmp_file"
-    mv "$users_tmp_file" "$USERS_DB"
-    chmod 600 "$USERS_DB"
-  fi
   rm -f "$rename_map_file"
   render_config
   restart_service
@@ -2632,14 +2045,8 @@ delete_node() {
     esac
     : > "$NODES_DB"
     chmod 600 "$NODES_DB"
-    if multi_user_enabled && [ -f "$USERS_DB" ]; then
-      : > "$USERS_DB"
-      chmod 600 "$USERS_DB"
-      reset_user_traffic_snapshot
-    fi
     render_config
     restart_service
-    refresh_user_traffic_rules_if_available >/dev/null 2>&1 || true
     ui_success "所有节点已删除，服务已重启。"
     return 0
   fi
@@ -2675,825 +2082,9 @@ delete_node() {
   ' "$NODES_DB" > "$tmp_file"
   mv "$tmp_file" "$NODES_DB"
   chmod 600 "$NODES_DB"
-  if multi_user_enabled; then
-    remove_users_for_node "$deleted"
-  fi
   render_config
   restart_service
-  refresh_user_traffic_rules_if_available >/dev/null 2>&1 || true
   ui_success "节点 $deleted 已删除，服务已重启。"
-}
-
-list_multi_users() {
-  if [ ! -s "$USERS_DB" ]; then
-    ui_warn "当前没有多用户记录。"
-    return 1
-  fi
-
-  ensure_user_ports
-  ui_section "多用户列表"
-  i=1
-  while IFS='|' read -r user_name user_node user_proto user_credential user_expire user_quota user_used user_enabled user_created user_note user_port user_extra; do
-    [ -n "$user_name" ] || continue
-    if is_user_active "$user_enabled" "$user_expire" "$user_quota" "$user_used"; then
-      status="启用"
-    elif [ "$user_enabled" = "1" ]; then
-      status="已过期"
-    else
-      status="禁用"
-    fi
-    quota_text="不限"
-    [ "${user_quota:-0}" != "0" ] && quota_text="$(format_bytes "$user_quota")"
-    used_text="$(format_bytes "${user_used:-0}")"
-    printf ' %s%s.%s %s%s%s  node=%s  proto=%s  port=%s  expire=%s  quota=%s  used=%s  status=%s\n' \
-      "$C_GREEN" "$i" "$C_RESET" "$C_BOLD" "$user_name" "$C_RESET" "$user_node" "$user_proto" "${user_port:-unknown}" "${user_expire:-never}" "$quota_text" "$used_text" "$status"
-    i=$((i + 1))
-  done < "$USERS_DB"
-}
-
-add_multi_user() {
-  ensure_multi_user_enabled
-  if [ ! -s "$NODES_DB" ]; then
-    ui_warn "当前没有节点，请先创建节点。"
-    return 1
-  fi
-
-  screen_title "添加多用户"
-  list_nodes || return 1
-  ui_prompt "请选择要绑定的节点编号："
-  read -r node_choice || true
-  case "$node_choice" in
-    ''|*[!0-9]*)
-      ui_error "请输入有效数字。"
-      return 1
-      ;;
-  esac
-
-  node_record="$(node_record_by_index "$node_choice")"
-  if [ -z "$node_record" ]; then
-    ui_error "未找到节点编号 $node_choice。"
-    return 1
-  fi
-
-  IFS='|' read -r user_proto user_node_name user_node_port user_value1 user_value2 user_value3 user_value4 user_value5 user_value6 <<EOF
-$node_record
-EOF
-  user_node_name="$(sanitize_db_field "$user_node_name")"
-
-  ui_prompt "请输入用户名（英文/数字/下划线，不能重复）："
-  read -r user_name || true
-  user_name="$(printf '%s' "$user_name" | tr -cd 'A-Za-z0-9._-')"
-  if [ -z "$user_name" ]; then
-    ui_error "用户名不能为空。"
-    return 1
-  fi
-  if user_name_exists "$user_name"; then
-    ui_error "用户名 $user_name 已存在。"
-    return 1
-  fi
-
-  ui_prompt "请输入到期日期 YYYY-MM-DD（留空为永不过期）："
-  read -r user_expire || true
-  user_expire="$(sanitize_user_field "$user_expire")"
-  if [ -n "$user_expire" ] && ! is_valid_date "$user_expire"; then
-    ui_error "日期格式无效。"
-    return 1
-  fi
-
-  ui_prompt "请输入流量配额（如 100G / 500M，留空或 0 为不限）："
-  read -r quota_input || true
-  quota_input="$(sanitize_user_field "$quota_input")"
-  if [ -z "$quota_input" ]; then
-    user_quota=0
-  else
-    user_quota="$(quota_to_bytes "$quota_input")" || {
-      ui_error "流量配额格式无效。"
-      return 1
-    }
-  fi
-
-  case "$user_proto" in
-    vless-reality|vless-ws)
-      user_credential="$(new_uuid)"
-      ;;
-    hysteria2|anytls)
-      user_credential="$(rand_alnum 32)"
-      ;;
-    ss2022)
-      user_credential="$(create_ss2022_password "$user_value2")"
-      ;;
-    tuicv5)
-      user_credential="$(create_tuicv5_credential)"
-      ;;
-    *)
-      ui_error "该节点协议暂不支持多用户。"
-      return 1
-      ;;
-  esac
-
-  default_user_port="$(unique_port)"
-  ui_prompt "请输入用户监听端口（默认 $default_user_port，回车自动分配）："
-  read -r user_port_input || true
-  if [ -z "$user_port_input" ]; then
-    user_port="$default_user_port"
-  else
-    case "$user_port_input" in
-      ''|*[!0-9]*)
-        ui_error "端口必须是数字。"
-        return 1
-        ;;
-    esac
-    if [ "$user_port_input" -lt 1 ] || [ "$user_port_input" -gt 65535 ]; then
-      ui_error "端口范围必须为 1-65535。"
-      return 1
-    fi
-    if port_in_use "$user_port_input"; then
-      ui_error "端口 $user_port_input 已被其他节点或用户占用。"
-      return 1
-    fi
-    user_port="$user_port_input"
-  fi
-
-  user_created="$(today_ymd)"
-  printf '%s|%s|%s|%s|%s|%s|0|1|%s||%s\n' \
-    "$user_name" "$user_node_name" "$user_proto" "$user_credential" "$user_expire" "$user_quota" "$user_created" "$user_port" >> "$USERS_DB"
-  chmod 600 "$USERS_DB"
-  render_config
-  restart_service
-  refresh_user_traffic_rules_if_available >/dev/null 2>&1 || true
-  ui_success "用户 $user_name 已添加并重载服务。"
-  SHARE_SERVER_IP="$(public_ip)"
-  export SHARE_SERVER_IP
-  print_node_link "$user_proto" "$user_name" "$user_port" "$user_credential" "$user_value2" "$user_value3" "$user_value4" "$user_value5" "$user_value6"
-}
-
-delete_multi_user() {
-  ensure_multi_user_enabled
-  screen_title "删除多用户"
-  list_multi_users || return 0
-  ui_prompt "请输入要删除的用户编号（0 返回）："
-  read -r user_choice || true
-  case "$user_choice" in
-    0) return 0 ;;
-    ''|*[!0-9]*)
-      ui_error "请输入有效数字。"
-      return 1
-      ;;
-  esac
-
-  user_record="$(user_record_by_index "$user_choice")"
-  if [ -z "$user_record" ]; then
-    ui_error "未找到用户编号 $user_choice。"
-    return 1
-  fi
-  user_name="${user_record%%|*}"
-  ui_prompt "确认删除用户 $user_name？输入 y 确认："
-  read -r confirm || true
-  case "$confirm" in
-    y|Y|yes|YES) ;;
-    *) ui_warn "已取消删除。"; return 0 ;;
-  esac
-
-  tmp_file="$(make_temp "$CONFIG_DIR/users.XXXXXX")"
-  awk -F'|' -v n="$user_choice" 'NF >= 9 { i++; if (i == n) next } { print }' "$USERS_DB" > "$tmp_file"
-  mv "$tmp_file" "$USERS_DB"
-  chmod 600 "$USERS_DB"
-  render_config
-  restart_service
-  refresh_user_traffic_rules_if_available >/dev/null 2>&1 || true
-  ui_success "用户 $user_name 已删除并重载服务。"
-}
-
-set_multi_user_enabled_state() {
-  target_enabled="$1"
-  action_text="$2"
-  ensure_multi_user_enabled
-  screen_title "$action_text"
-  list_multi_users || return 0
-  ui_prompt "请输入用户编号（0 返回）："
-  read -r user_choice || true
-  case "$user_choice" in
-    0) return 0 ;;
-    ''|*[!0-9]*)
-      ui_error "请输入有效数字。"
-      return 1
-      ;;
-  esac
-
-  user_record="$(user_record_by_index "$user_choice")"
-  if [ -z "$user_record" ]; then
-    ui_error "未找到用户编号 $user_choice。"
-    return 1
-  fi
-  user_name="${user_record%%|*}"
-  tmp_file="$(make_temp "$CONFIG_DIR/users.XXXXXX")"
-  awk -F'|' -v n="$user_choice" -v enabled="$target_enabled" '
-    BEGIN { OFS = FS }
-    NF >= 9 {
-      i++
-      if (i == n) { $8 = enabled }
-    }
-    { print }
-  ' "$USERS_DB" > "$tmp_file"
-  mv "$tmp_file" "$USERS_DB"
-  chmod 600 "$USERS_DB"
-  render_config
-  restart_service
-  refresh_user_traffic_rules_if_available >/dev/null 2>&1 || true
-  ui_success "用户 $user_name 已更新为 $action_text。"
-}
-
-edit_multi_user_limits() {
-  ensure_multi_user_enabled
-  screen_title "修改用户到期/配额"
-  list_multi_users || return 0
-  ui_prompt "请输入用户编号（0 返回）："
-  read -r user_choice || true
-  case "$user_choice" in
-    0) return 0 ;;
-    ''|*[!0-9]*)
-      ui_error "请输入有效数字。"
-      return 1
-      ;;
-  esac
-
-  user_record="$(user_record_by_index "$user_choice")"
-  if [ -z "$user_record" ]; then
-    ui_error "未找到用户编号 $user_choice。"
-    return 1
-  fi
-  IFS='|' read -r user_name user_node user_proto user_credential user_expire user_quota user_used user_enabled user_created user_note user_port user_extra <<EOF
-$user_record
-EOF
-
-  ui_prompt "请输入新的到期日期 YYYY-MM-DD（当前 ${user_expire:-永不过期}，留空不变，输入 never 清空）："
-  read -r new_expire || true
-  new_expire="$(sanitize_user_field "$new_expire")"
-  case "$new_expire" in
-    '') new_expire="$user_expire" ;;
-    never|NEVER|none|NONE) new_expire="" ;;
-    *)
-      if ! is_valid_date "$new_expire"; then
-        ui_error "日期格式无效。"
-        return 1
-      fi
-      ;;
-  esac
-
-  ui_prompt "请输入新的流量配额（当前 $(format_bytes "${user_quota:-0}")，留空不变，0 为不限）："
-  read -r new_quota_input || true
-  new_quota_input="$(sanitize_user_field "$new_quota_input")"
-  if [ -z "$new_quota_input" ]; then
-    new_quota="$user_quota"
-  else
-    new_quota="$(quota_to_bytes "$new_quota_input")" || {
-      ui_error "流量配额格式无效。"
-      return 1
-    }
-  fi
-
-  tmp_file="$(make_temp "$CONFIG_DIR/users.XXXXXX")"
-  awk -F'|' -v n="$user_choice" -v expire="$new_expire" -v quota="$new_quota" '
-    BEGIN { OFS = FS }
-    NF >= 9 {
-      i++
-      if (i == n) {
-        $5 = expire
-        $6 = quota
-      }
-    }
-    { print }
-  ' "$USERS_DB" > "$tmp_file"
-  mv "$tmp_file" "$USERS_DB"
-  chmod 600 "$USERS_DB"
-  render_config
-  restart_service
-  refresh_user_traffic_rules_if_available >/dev/null 2>&1 || true
-  ui_success "用户 $user_name 的到期/配额已更新。"
-}
-
-refresh_multi_user_status() {
-  ensure_multi_user_enabled
-  screen_title "刷新用户状态"
-  render_config
-  restart_service
-  refresh_user_traffic_rules_if_available >/dev/null 2>&1 || true
-  ui_success "已重新渲染配置。过期、禁用或超额用户不会写入独立 listener。"
-}
-
-acquire_traffic_lock() {
-  mkdir -p "$CONFIG_DIR" 2>/dev/null || return 1
-  if mkdir "$TRAFFIC_LOCK_DIR" 2>/dev/null; then
-    printf '%s\n' "$$" > "$TRAFFIC_LOCK_DIR/pid"
-    return 0
-  fi
-
-  if [ -f "$TRAFFIC_LOCK_DIR/pid" ]; then
-    lock_pid="$(cat "$TRAFFIC_LOCK_DIR/pid" 2>/dev/null || printf '')"
-    case "$lock_pid" in
-      ''|*[!0-9]*) ;;
-      *) kill -0 "$lock_pid" 2>/dev/null && return 1 ;;
-    esac
-  fi
-  rm -f "$TRAFFIC_LOCK_DIR/pid"
-  rmdir "$TRAFFIC_LOCK_DIR" 2>/dev/null || return 1
-  mkdir "$TRAFFIC_LOCK_DIR" 2>/dev/null || return 1
-  printf '%s\n' "$$" > "$TRAFFIC_LOCK_DIR/pid"
-}
-
-release_traffic_lock() {
-  rm -f "$TRAFFIC_LOCK_DIR/pid"
-  rmdir "$TRAFFIC_LOCK_DIR" 2>/dev/null || true
-}
-
-_update_user_traffic_from_iptables() {
-  traffic_quiet="${1:-0}"
-  traffic_enforce="${2:-1}"
-  ensure_multi_user_enabled
-  [ "$traffic_quiet" = "1" ] || screen_title "刷新流量统计"
-  if [ ! -s "$USERS_DB" ]; then
-    [ "$traffic_quiet" = "1" ] || ui_warn "当前没有多用户记录。"
-    return 0
-  fi
-
-  ensure_user_ports
-  ensure_user_traffic_rules_ready || {
-    [ "$traffic_quiet" = "1" ] || ui_error "无法准备 iptables 统计规则。请检查容器 NET_ADMIN 权限。"
-    return 1
-  }
-  had_traffic_snapshot=1
-  [ -f "$TRAFFIC_DB" ] || had_traffic_snapshot=0
-  [ -f "$TRAFFIC_DB" ] || reset_user_traffic_snapshot
-  chmod 600 "$TRAFFIC_DB"
-  tmp_current="$(make_temp "$CONFIG_DIR/traffic-current.XXXXXX")"
-  tmp_deltas="$(make_temp "$CONFIG_DIR/traffic-delta.XXXXXX")"
-  tmp_users="$(make_temp "$CONFIG_DIR/users.XXXXXX")"
-
-  ipt="$(iptables_cmd)" || {
-    rm -f "$tmp_current" "$tmp_deltas" "$tmp_users"
-    [ "$traffic_quiet" = "1" ] || ui_error "未找到 iptables，无法读取 IPv4 流量统计。"
-    return 1
-  }
-  ip6t=""
-  if traffic_ipv6_enabled; then
-    ip6t="$(ip6tables_cmd)" || {
-      rm -f "$tmp_current" "$tmp_deltas" "$tmp_users"
-      [ "$traffic_quiet" = "1" ] || ui_error "IPv6 已开启，但未找到 ip6tables，无法读取 IPv6 流量统计。"
-      return 1
-    }
-  fi
-  {
-    traffic_counter_lines_for_cmd "$ipt"
-    if [ -n "$ip6t" ]; then
-      traffic_counter_lines_for_cmd "$ip6t"
-    fi
-  } | awk -F'|' '
-    {
-      total[$1] += $2
-    }
-    END {
-      for (port in total) print port "|" int(total[port])
-    }
-  ' > "$tmp_current"
-
-  if [ ! -s "$tmp_current" ]; then
-    rm -f "$tmp_current" "$tmp_deltas" "$tmp_users"
-    [ "$traffic_quiet" = "1" ] || ui_warn "当前没有可读取的用户端口计数。请确认用户端口已有连接，并检查 iptables 权限。"
-    return 1
-  fi
-
-  if [ "$had_traffic_snapshot" = "0" ]; then
-    mv "$tmp_current" "$TRAFFIC_DB"
-    chmod 600 "$TRAFFIC_DB"
-    rm -f "$tmp_deltas" "$tmp_users"
-    [ "$traffic_quiet" = "1" ] || ui_warn "已建立端口流量快照。请在用户产生流量后再次刷新，才会累计增量。"
-    return 0
-  fi
-
-  awk -F'|' '
-    BEGIN { OFS = FS }
-    NR == FNR {
-      previous[$1] = $2
-      next
-    }
-    {
-      current = $2 + 0
-      old = (($1 in previous) ? previous[$1] : 0) + 0
-      delta = current - old
-      if (delta > 0) add[$1] += delta
-    }
-    END {
-      for (user in add) print user, int(add[user])
-    }
-  ' "$TRAFFIC_DB" "$tmp_current" > "$tmp_deltas" 2>/dev/null
-
-  if [ ! -s "$tmp_deltas" ]; then
-    mv "$tmp_current" "$TRAFFIC_DB"
-    chmod 600 "$TRAFFIC_DB"
-    rm -f "$tmp_deltas" "$tmp_users"
-    [ "$traffic_quiet" = "1" ] || ui_warn "已保存当前连接快照。本次没有新的可累计流量，请稍后再次刷新。"
-    return 0
-  fi
-
-  changed_count="$(awk -F'|' '
-    NR == FNR {
-      delta[$1] = $2 + 0
-      next
-    }
-    BEGIN { OFS = FS }
-    NF >= 9 {
-      user_delta = 0
-      if (NF >= 11 && $11 in delta) user_delta += delta[$11]
-      if (user_delta > 0) {
-        old = $7 + 0
-        quota = $6 + 0
-        enabled = $8
-        new_used = int(old + user_delta)
-        if (enabled == "1" && quota > 0 && new_used >= quota) crossed++
-        $7 = new_used
-        changed++
-  }
-}
-
-    { print }
-    END {
-      printf "%d|%d", changed, crossed > "/dev/stderr"
-    }
-  ' "$tmp_deltas" "$USERS_DB" > "$tmp_users" 2>"$tmp_users.count")"
-  count_text="$(cat "$tmp_users.count" 2>/dev/null || printf '0|0')"
-  rm -f "$tmp_users.count"
-  IFS='|' read -r changed_count quota_crossed_count <<EOF
-$count_text
-EOF
-  changed_count="${changed_count:-0}"
-  quota_crossed_count="${quota_crossed_count:-0}"
-
-  if [ "${changed_count:-0}" = "0" ]; then
-    mv "$tmp_current" "$TRAFFIC_DB"
-    chmod 600 "$TRAFFIC_DB"
-    rm -f "$tmp_deltas" "$tmp_users"
-    [ "$traffic_quiet" = "1" ] || ui_warn "iptables 返回了端口流量，但未匹配到 users.db 中的用户端口。请确认连接走的是用户独立端口。"
-    return 1
-  fi
-
-  mv "$tmp_users" "$USERS_DB"
-  chmod 600 "$USERS_DB"
-  mv "$tmp_current" "$TRAFFIC_DB"
-  chmod 600 "$TRAFFIC_DB"
-  rm -f "$tmp_deltas"
-
-  [ "$traffic_quiet" = "1" ] || ui_success "已更新 $changed_count 个用户的流量用量。"
-  [ "$traffic_quiet" = "1" ] || list_multi_users
-  if [ "$quota_crossed_count" != "0" ]; then
-    if [ "$traffic_enforce" != "1" ]; then
-      [ "$traffic_quiet" = "1" ] || ui_warn "检测到 $quota_crossed_count 个用户达到流量配额，本次只记录用量，不重启 Mihomo。"
-      return 0
-    fi
-    render_config
-    restart_service
-    refresh_user_traffic_rules_if_available >/dev/null 2>&1 || true
-    [ "$traffic_quiet" = "1" ] || ui_success "检测到 $quota_crossed_count 个用户达到流量配额，已重载服务并移除对应 listener。"
-  else
-    [ "$traffic_quiet" = "1" ] || ui_success "未触发新的配额限制，本次未重启 Mihomo。"
-  fi
-}
-
-update_user_traffic_from_iptables() {
-  acquire_traffic_lock || {
-    [ "${1:-0}" = "1" ] || ui_warn "已有流量统计任务正在运行，本次刷新已跳过。"
-    return 0
-  }
-  _update_user_traffic_from_iptables "$@"
-  traffic_result=$?
-  release_traffic_lock
-  return "$traffic_result"
-}
-
-update_user_traffic_from_connections() {
-  update_user_traffic_from_iptables "${1:-0}" "${2:-1}"
-}
-
-traffic_auto_cron_line() {
-  printf '*/10 * * * * %s traffic-auto >/dev/null 2>&1 # %s\n' "$CLI_PATH" "$TRAFFIC_CRON_MARK"
-}
-
-traffic_auto_enabled() {
-  command -v crontab >/dev/null 2>&1 || return 1
-  crontab -l 2>/dev/null | grep -q "$TRAFFIC_CRON_MARK"
-}
-
-run_traffic_auto_refresh() {
-  need_root
-  ensure_installed
-  ensure_multi_user_enabled
-  update_user_traffic_from_connections 1 1
-}
-
-enable_traffic_auto_refresh() {
-  ensure_multi_user_enabled
-  ensure_cron_service || return 1
-  tmp_file="$(make_temp "$CONFIG_DIR/cron.XXXXXX")"
-  crontab -l 2>/dev/null | grep -v "$TRAFFIC_CRON_MARK" > "$tmp_file" || true
-  traffic_auto_cron_line >> "$tmp_file"
-  crontab "$tmp_file" || {
-    rm -f "$tmp_file"
-    ui_error "写入 crontab 失败。"
-    return 1
-  }
-  rm -f "$tmp_file"
-  ui_success "已启用每 10 分钟自动刷新流量统计。"
-}
-
-disable_traffic_auto_refresh() {
-  if ! command -v crontab >/dev/null 2>&1; then
-    ui_success "未检测到 crontab，无需关闭自动刷新。"
-    return 0
-  fi
-  tmp_file="$(make_temp "$CONFIG_DIR/cron.XXXXXX")"
-  crontab -l 2>/dev/null | grep -v "$TRAFFIC_CRON_MARK" > "$tmp_file" || true
-  crontab "$tmp_file" || {
-    rm -f "$tmp_file"
-    ui_error "更新 crontab 失败。"
-    return 1
-  }
-  rm -f "$tmp_file"
-  ui_success "已关闭自动刷新流量统计。"
-}
-
-cleanup_traffic_auto_refresh() {
-  command -v crontab >/dev/null 2>&1 || return 0
-  tmp_file="$(make_temp /tmp/mh-cron.XXXXXX)"
-  crontab -l 2>/dev/null | grep -v "$TRAFFIC_CRON_MARK" > "$tmp_file" || true
-  crontab "$tmp_file" >/dev/null 2>&1 || true
-  rm -f "$tmp_file"
-  rm -f "$TRAFFIC_LOCK_DIR/pid"
-  rmdir "$TRAFFIC_LOCK_DIR" 2>/dev/null || true
-}
-
-traffic_auto_refresh_menu() {
-  ensure_multi_user_enabled
-  screen_title "自动刷新流量统计"
-  if command -v crontab >/dev/null 2>&1 && traffic_auto_enabled; then
-    auto_status="已启用"
-  else
-    auto_status="未启用"
-  fi
-  cat <<EOF
- 当前状态：$auto_status
-${C_CYAN}----------------------------------------------------${C_RESET}
-   ${C_GREEN}1.${C_RESET} 启用每 10 分钟自动刷新
-   ${C_GREEN}2.${C_RESET} 关闭自动刷新
-${C_CYAN}----------------------------------------------------${C_RESET}
-   ${C_GREEN}0.${C_RESET} 返回上一级
-${C_CYAN}====================================================${C_RESET}
-EOF
-  ui_prompt "请输入数字选择 (0-2)："
-  read -r auto_choice || true
-  case "$auto_choice" in
-    1) enable_traffic_auto_refresh ;;
-    2) disable_traffic_auto_refresh ;;
-    0) return 0 ;;
-    *) ui_error "无效选择。" ;;
-  esac
-}
-
-reset_multi_user_traffic() {
-  ensure_multi_user_enabled
-  screen_title "重置用户流量"
-  list_multi_users || return 0
-  ui_prompt "请输入要重置流量的用户编号（0 返回）："
-  read -r user_choice || true
-  case "$user_choice" in
-    0) return 0 ;;
-    ''|*[!0-9]*)
-      ui_error "请输入有效数字。"
-      return 1
-      ;;
-  esac
-
-  user_record="$(user_record_by_index "$user_choice")"
-  if [ -z "$user_record" ]; then
-    ui_error "未找到用户编号 $user_choice。"
-    return 1
-  fi
-  IFS='|' read -r user_name user_node user_proto user_credential user_expire user_quota user_used user_enabled user_created user_note user_port user_extra <<EOF
-$user_record
-EOF
-  tmp_file="$(make_temp "$CONFIG_DIR/users.XXXXXX")"
-  tmp_traffic="$(make_temp "$CONFIG_DIR/traffic.XXXXXX")"
-  awk -F'|' -v n="$user_choice" '
-    BEGIN { OFS = FS }
-    NF >= 9 {
-      i++
-      if (i == n) { $7 = 0 }
-    }
-    { print }
-  ' "$USERS_DB" > "$tmp_file"
-  mv "$tmp_file" "$USERS_DB"
-  chmod 600 "$USERS_DB"
-  if [ -s "$TRAFFIC_DB" ]; then
-    awk -F'|' -v p="$user_port" '
-      BEGIN { seen = 0 }
-      $1 == p { print p "|0"; seen = 1; next }
-      { print }
-      END { if (p != "" && seen == 0) print p "|0" }
-    ' "$TRAFFIC_DB" > "$tmp_traffic"
-    mv "$tmp_traffic" "$TRAFFIC_DB"
-  else
-    rm -f "$tmp_traffic"
-    reset_user_traffic_snapshot
-  fi
-  chmod 600 "$TRAFFIC_DB"
-  render_config
-  restart_service
-  refresh_user_traffic_rules_if_available >/dev/null 2>&1 || true
-  ui_success "用户 $user_name 的已用流量已重置。"
-}
-
-edit_multi_user_port() {
-  ensure_multi_user_enabled
-  screen_title "修改用户端口"
-  list_multi_users || return 0
-  ui_prompt "请输入要修改端口的用户编号（0 返回）："
-  read -r user_choice || true
-  case "$user_choice" in
-    0) return 0 ;;
-    ''|*[!0-9]*)
-      ui_error "请输入有效数字。"
-      return 1
-      ;;
-  esac
-
-  user_record="$(user_record_by_index "$user_choice")"
-  if [ -z "$user_record" ]; then
-    ui_error "未找到用户编号 $user_choice。"
-    return 1
-  fi
-  IFS='|' read -r user_name user_node user_proto user_credential user_expire user_quota user_used user_enabled user_created user_note user_port user_extra <<EOF
-$user_record
-EOF
-
-  ui_prompt "请输入新的用户监听端口（当前 ${user_port:-未分配}，留空自动生成）："
-  read -r new_port || true
-  if [ -z "$new_port" ]; then
-    new_port="$(unique_port)"
-  else
-    case "$new_port" in
-      ''|*[!0-9]*)
-        ui_error "端口必须是数字。"
-        return 1
-        ;;
-    esac
-    if [ "$new_port" -lt 1 ] || [ "$new_port" -gt 65535 ]; then
-      ui_error "端口范围必须为 1-65535。"
-      return 1
-    fi
-    if [ "$new_port" != "${user_port:-}" ] && port_in_use "$new_port"; then
-      ui_error "端口 $new_port 已被其他节点或用户占用。"
-      return 1
-    fi
-  fi
-
-  tmp_file="$(make_temp "$CONFIG_DIR/users.XXXXXX")"
-  awk -F'|' -v n="$user_choice" -v port="$new_port" '
-    BEGIN { OFS = FS }
-    NF >= 9 {
-      i++
-      if (i == n) {
-        while (NF < 11) { $(NF + 1) = "" }
-        $11 = port
-      }
-    }
-    { print }
-  ' "$USERS_DB" > "$tmp_file"
-  mv "$tmp_file" "$USERS_DB"
-  chmod 600 "$USERS_DB"
-  reset_user_traffic_snapshot
-  render_config
-  restart_service
-  refresh_user_traffic_rules_if_available >/dev/null 2>&1 || true
-  ui_success "用户 $user_name 的端口已更新为 $new_port，流量快照已重置。"
-}
-
-show_user_subscription() {
-  ensure_multi_user_enabled
-  screen_title "分发用户订阅"
-  list_multi_users || return 0
-  ui_prompt "请输入要分发订阅的用户编号（0 返回）："
-  read -r user_choice || true
-  case "$user_choice" in
-    0) return 0 ;;
-    ''|*[!0-9]*)
-      ui_error "请输入有效数字。"
-      return 1
-      ;;
-  esac
-
-  user_record="$(user_record_by_index "$user_choice")"
-  if [ -z "$user_record" ]; then
-    ui_error "未找到用户编号 $user_choice。"
-    return 1
-  fi
-
-  IFS='|' read -r user_name user_node user_proto user_credential user_expire user_quota user_used user_enabled user_created user_note user_port user_extra <<EOF
-$user_record
-EOF
-
-  if ! is_user_active "$user_enabled" "$user_expire" "$user_quota" "$user_used"; then
-    ui_warn "用户 $user_name 当前未启用、已过期或已超出流量配额，订阅链接可能无法连接。"
-  fi
-
-  node_record="$(node_record_by_name_proto "$user_node" "$user_proto")"
-  if [ -z "$node_record" ]; then
-    ui_error "找不到用户绑定的原始节点：$user_node / $user_proto"
-    return 1
-  fi
-
-  IFS='|' read -r node_proto node_name node_port value1 value2 value3 value4 value5 value6 <<EOF
-$node_record
-EOF
-
-  SHARE_SERVER_IP="$(public_ip)"
-  export SHARE_SERVER_IP
-  case "${user_port:-}" in
-    ''|*[!0-9]*)
-      render_config
-      user_record="$(user_record_by_index "$user_choice")"
-      IFS='|' read -r user_name user_node user_proto user_credential user_expire user_quota user_used user_enabled user_created user_note user_port user_extra <<EOF
-$user_record
-EOF
-      ;;
-  esac
-
-  user_link="$(node_share_link "$user_proto" "$user_name" "$user_port" "$user_credential" "$value2" "$value3" "$value4" "$value5" "$value6")"
-  sub_base64="$(printf '%s\n' "$user_link" | base64_one_line)"
-
-  cat <<EOF
-
-${C_CYAN}----------------------------------------------------${C_RESET}
- ${C_YELLOW}[+] 用户信息${C_RESET}
- 用户：$user_name
- 节点：$user_node
- 协议：$user_proto
- 用户端口：$user_port
- 绑定节点端口：$node_port
-
- ${C_GREEN}[+] 用户节点链接${C_RESET}
-$user_link
-
- ${C_GREEN}[+] 用户订阅 Base64${C_RESET}
-$sub_base64
-${C_CYAN}----------------------------------------------------${C_RESET}
-EOF
-}
-
-multi_user_panel() {
-  need_root
-  ensure_installed
-  ensure_multi_user_enabled
-  while true; do
-    screen_title "多用户管理面板"
-    cat <<EOF
- ${C_YELLOW}[+] 用户管理${C_RESET}
-   ${C_GREEN} 1.${C_RESET} 添加用户
-   ${C_GREEN} 2.${C_RESET} 查看用户
-   ${C_GREEN} 3.${C_RESET} 删除用户
-   ${C_GREEN} 4.${C_RESET} 禁用用户
-   ${C_GREEN} 5.${C_RESET} 启用用户
-
- ${C_YELLOW}[+] 状态与流量${C_RESET}
-   ${C_GREEN} 6.${C_RESET} 修改到期时间/流量配额
-   ${C_GREEN} 7.${C_RESET} 刷新用户状态
-   ${C_GREEN} 8.${C_RESET} 刷新流量统计
-   ${C_GREEN} 9.${C_RESET} 重置用户流量
-
- ${C_YELLOW}[+] 订阅与调度${C_RESET}
-   ${C_GREEN}10.${C_RESET} 分发用户订阅
-   ${C_GREEN}11.${C_RESET} 修改用户端口
-   ${C_GREEN}12.${C_RESET} 自动刷新流量统计
-${C_CYAN}----------------------------------------------------${C_RESET}
-   ${C_GREEN} 0.${C_RESET} 返回主菜单
-${C_CYAN}====================================================${C_RESET}
-EOF
-    ui_prompt "请输入数字选择 (0-12)："
-    read -r user_panel_choice || true
-    case "$user_panel_choice" in
-      1) add_multi_user; pause ;;
-      2) list_multi_users; pause ;;
-      3) delete_multi_user; pause ;;
-      4) set_multi_user_enabled_state 0 "禁用用户"; pause ;;
-      5) set_multi_user_enabled_state 1 "启用用户"; pause ;;
-      6) edit_multi_user_limits; pause ;;
-      7) refresh_multi_user_status; pause ;;
-      8) update_user_traffic_from_connections; pause ;;
-      9) reset_multi_user_traffic; pause ;;
-      10) show_user_subscription; pause ;;
-      11) edit_multi_user_port; pause ;;
-      12) traffic_auto_refresh_menu; pause ;;
-      0) return 0 ;;
-      *) ui_error "无效选择，请输入 0-12。"; pause ;;
-    esac
-  done
 }
 
 show_config() {
@@ -3724,8 +2315,6 @@ uninstall_all() {
       ;;
   esac
 
-  cleanup_user_traffic_rules
-  cleanup_traffic_auto_refresh
   rm -f "$BIN_PATH" "$CLI_PATH" "$LOGROTATE_CONF_FILE"
   rm -rf "$CONFIG_DIR" "$LOG_DIR"
   ui_success "卸载完成。"
@@ -3752,17 +2341,8 @@ menu() {
       ipv6_summary="关闭"
     fi
 
-    multi_user_status_line=""
-    multi_user_menu_line=""
     menu_choices="0-11"
     invalid_choices="0-11"
-    if multi_user_enabled; then
-      current_users="$(user_count)"
-      multi_user_status_line="  >  ${C_BOLD}多用户${C_RESET}：已启用（${current_users} 个）"
-      multi_user_menu_line="   ${C_GREEN}12.${C_RESET} 多用户管理面板"
-      menu_choices="0-12"
-      invalid_choices="0-12"
-    fi
 
     cat <<EOF
 ${C_CYAN}====================================================${C_RESET}
@@ -3770,9 +2350,6 @@ ${C_CYAN}====================================================${C_RESET}
 ${C_CYAN}====================================================${C_RESET}
   >  ${C_BOLD}作者${C_RESET}：${C_PURPLE}${SCRIPT_AUTHOR}${C_RESET}    ${C_BOLD}版本${C_RESET}：${C_PURPLE}${SCRIPT_VERSION}${C_RESET}
   >  ${C_BOLD}状态${C_RESET}：${current_status_badge}      ${C_BOLD}节点${C_RESET}：${current_nodes} 个    ${C_BOLD}IPv6${C_RESET}：${ipv6_summary}
-EOF
-    [ -n "$multi_user_status_line" ] && printf '%s\n' "$multi_user_status_line"
-    cat <<EOF
 ${C_CYAN}----------------------------------------------------${C_RESET}
  ${C_YELLOW}[+] 节点管理${C_RESET}
    ${C_GREEN} 1.${C_RESET} 创建代理节点
@@ -3790,9 +2367,6 @@ ${C_CYAN}----------------------------------------------------${C_RESET}
  ${C_YELLOW}[+] 系统维护${C_RESET}
    ${C_GREEN}10.${C_RESET} 更新管理脚本
    ${C_GREEN}11.${C_RESET} 彻底卸载脚本
-EOF
-    [ -n "$multi_user_menu_line" ] && printf '%s\n' "$multi_user_menu_line"
-    cat <<EOF
 ${C_CYAN}----------------------------------------------------${C_RESET}
    ${C_GREEN} 0.${C_RESET} 退出管理面板
 ${C_CYAN}====================================================${C_RESET}
@@ -3812,13 +2386,6 @@ EOF
       9|88) log_maintenance_menu; pause ;;
       10) update_script; pause ;;
       11) uninstall_all; pause ;;
-      12|77)
-        if multi_user_enabled; then
-          multi_user_panel; pause
-        else
-          ui_error "多用户管理未启用。"; pause
-        fi
-        ;;
       0) clear; exit 0 ;;
       *) ui_error "无效选择，请输入 $invalid_choices。"; pause ;;
     esac
@@ -3832,11 +2399,6 @@ if [ "${MH_LIB_ONLY:-0}" != "1" ]; then
     rename|rename-all|33) rename_all_nodes ;;
     apply-runtime|runtime-apply) apply_saved_runtime_service ;;
     ipv6|ip6|66) ipv6_settings_menu ;;
-    traffic|usage) need_root; ensure_installed; update_user_traffic_from_connections ;;
-    traffic-auto) run_traffic_auto_refresh ;;
-    traffic-cron|auto-traffic|traffic-auto-menu) need_root; ensure_installed; traffic_auto_refresh_menu ;;
-    sub-user|user-sub|user-subscription) need_root; ensure_installed; show_user_subscription ;;
-    users|user|multi-user|77) multi_user_panel ;;
     list|nodes) show_all_nodes ;;
     config) show_config ;;
     delete|del|remove) delete_node ;;

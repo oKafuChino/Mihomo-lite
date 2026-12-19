@@ -157,13 +157,32 @@ service_status_text() {
   esac
 }
 
+service_status_badge() {
+  status_text="$(service_status_text)"
+  case "$status_text" in
+    运行中) printf '%s%s%s' "$C_GREEN" "$status_text" "$C_RESET" ;;
+    未运行) printf '%s%s%s' "$C_RED" "$status_text" "$C_RESET" ;;
+    *) printf '%s%s%s' "$C_YELLOW" "$status_text" "$C_RESET" ;;
+  esac
+}
+
+node_count() {
+  [ -s "$NODES_DB" ] || { printf '0'; return 0; }
+  awk -F'|' -v re="$SUPPORTED_PROTO_RE" '$1 ~ re { c++ } END { printf "%d", c + 0 }' "$NODES_DB" 2>/dev/null
+}
+
+user_count() {
+  [ -s "$USERS_DB" ] || { printf '0'; return 0; }
+  awk -F'|' 'NF >= 9 { c++ } END { printf "%d", c + 0 }' "$USERS_DB" 2>/dev/null
+}
+
 install_packages() {
   if command -v apk >/dev/null 2>&1; then
-    apk add --no-cache ca-certificates "$@" >/dev/null
+    apk add --no-cache ca-certificates "$@" </dev/null
   elif command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update
-    apt-get install -y ca-certificates "$@"
+    apt-get update </dev/null
+    apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" ca-certificates "$@" </dev/null
   else
     red "未找到 apk 或 apt-get，无法自动安装依赖。"
     exit 1
@@ -717,6 +736,7 @@ prompt_multi_user_feature() {
     ui_prompt "是否安装多用户管理面板？仅首次安装时选择 [y/N]："
     read -r enable_multi_user </dev/tty || true
   fi
+  enable_multi_user="$(printf '%s' "${enable_multi_user:-}" | tr -d '\r[:space:]')"
   case "$enable_multi_user" in
     y|Y|yes|YES)
       MIHOMO_MULTI_USER="true"
@@ -728,7 +748,7 @@ prompt_multi_user_feature() {
     *)
       MIHOMO_MULTI_USER="false"
       write_feature_settings
-      ui_warn "未启用多用户管理面板，菜单不会显示 77。"
+      ui_warn "未启用多用户管理面板，主菜单不会显示多用户入口。"
       ;;
   esac
 }
@@ -925,10 +945,12 @@ detect_arch() {
 
 latest_download_url() {
   arch="$(detect_arch)"
-  release_json="$(curl -fsSL "$GITHUB_API")" || {
-    red "无法访问 mihomo GitHub Release API。"
+  printf ' %s[+] %s%s\n' "$C_YELLOW" "获取 Mihomo 最新版本信息" "$C_RESET" >&2
+  release_json="$(curl -fsSL --connect-timeout 10 --max-time 30 "$GITHUB_API" 2>/dev/null || curl -4 -fsSL --connect-timeout 10 --max-time 30 "$GITHUB_API" 2>/dev/null || true)"
+  if [ -z "$release_json" ]; then
+    red "无法访问 mihomo GitHub Release API（超时或网络受限）。" >&2
     exit 1
-  }
+  fi
 
   urls="$(printf '%s\n' "$release_json" | sed -n 's/.*"browser_download_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
   download_url="$(printf '%s\n' "$urls" | grep -Ei "mihomo-linux-${arch}.*compatible.*\.gz$" | head -n 1 || true)"
@@ -1653,21 +1675,34 @@ install_core() {
   apply_optimal_runtime_tuning
   ui_success "已自动配置最优运行参数：GOMEMLIMIT=$MIHOMO_GOMEMLIMIT，GOGC=$MIHOMO_GOGC，GOMAXPROCS=$MIHOMO_GOMAXPROCS，GODEBUG=$MIHOMO_GODEBUG"
   prompt_multi_user_feature
-  ui_section "安装系统依赖"
-  install_packages curl gzip openssl
+  missing_pkgs=""
+  command -v curl >/dev/null 2>&1 || missing_pkgs="$missing_pkgs curl"
+  command -v gzip >/dev/null 2>&1 || missing_pkgs="$missing_pkgs gzip"
+  command -v openssl >/dev/null 2>&1 || missing_pkgs="$missing_pkgs openssl"
+  if [ -n "$missing_pkgs" ]; then
+    ui_section "安装系统依赖：$missing_pkgs"
+    # shellcheck disable=SC2086
+    install_packages $missing_pkgs
+  else
+    ui_success "系统依赖已就绪（curl / gzip / openssl）。"
+  fi
   mkdir -p "$CONFIG_DIR" "$LOG_DIR"
-  apply_log_maintenance || ui_warn "日志轮转配置未完全应用，安装完成后可输入 mh 88 重试。"
+  ui_section "配置日志轮转"
+  apply_log_maintenance || ui_warn "日志轮转配置未完全应用，安装完成后可在面板中进入日志维护重试。"
 
-  download_url="$(latest_download_url)"
+  download_url="$(latest_download_url)" || exit 1
   tmp_file="$(make_temp /tmp/mihomo.XXXXXX)"
   bin_tmp="$(make_temp /tmp/mihomo-bin.XXXXXX)"
 
   ui_warn "下载地址：$download_url"
   ui_section "下载并安装 Mihomo 内核"
-  curl -fL "$download_url" -o "$tmp_file" || {
-    rm -f "$tmp_file" "$bin_tmp"
-    exit 1
-  }
+  if ! curl -fL --connect-timeout 10 --max-time 180 "$download_url" -o "$tmp_file"; then
+    ui_warn "下载失败，尝试使用 IPv4 重新下载..."
+    curl -4 -fL --connect-timeout 10 --max-time 180 "$download_url" -o "$tmp_file" || {
+      rm -f "$tmp_file" "$bin_tmp"
+      exit 1
+    }
+  fi
   gzip -dc "$tmp_file" > "$bin_tmp" || {
     rm -f "$tmp_file" "$bin_tmp"
     exit 1
@@ -1685,6 +1720,7 @@ install_core() {
   fi
   render_config
 
+  ui_section "启动 Mihomo 服务"
   manager="$(service_manager)"
   case "$manager" in
     systemd) write_systemd_service ;;
@@ -2453,11 +2489,8 @@ add_node() {
   need_root
   ensure_installed
 
-  clear 2>/dev/null || true
+  screen_title "创建代理节点"
   cat <<EOF
-${C_CYAN}====================================================${C_RESET}
- [*] ${C_BOLD}创建代理节点${C_RESET}
-${C_CYAN}====================================================${C_RESET}
  ${C_YELLOW}[+] 请选择协议类型${C_RESET}
    ${C_GREEN}1.${C_RESET} VLESS + Reality
    ${C_GREEN}2.${C_RESET} Hysteria2
@@ -2466,7 +2499,7 @@ ${C_CYAN}====================================================${C_RESET}
    ${C_GREEN}5.${C_RESET} Shadowsocks 2022
    ${C_GREEN}6.${C_RESET} TUIC v5
 ${C_CYAN}----------------------------------------------------${C_RESET}
- ${C_GREEN}0.${C_RESET} => 返回主菜单
+   ${C_GREEN}0.${C_RESET} 返回主菜单
 ${C_CYAN}====================================================${C_RESET}
 EOF
   ui_prompt "请输入数字选择 (0-6)："
@@ -2480,7 +2513,7 @@ EOF
     5) add_ss2022_node ;;
     6) add_tuicv5_node ;;
     0) return 0 ;;
-    *) red "无效选择。"; exit 1 ;;
+    *) ui_error "无效选择，请输入 0-6。"; return 1 ;;
   esac
 }
 
@@ -3185,10 +3218,11 @@ traffic_auto_refresh_menu() {
   fi
   cat <<EOF
  当前状态：$auto_status
-
- ${C_GREEN}1.${C_RESET} 启用每 10 分钟自动刷新
- ${C_GREEN}2.${C_RESET} 关闭自动刷新
- ${C_GREEN}0.${C_RESET} => 返回上一级
+${C_CYAN}----------------------------------------------------${C_RESET}
+   ${C_GREEN}1.${C_RESET} 启用每 10 分钟自动刷新
+   ${C_GREEN}2.${C_RESET} 关闭自动刷新
+${C_CYAN}----------------------------------------------------${C_RESET}
+   ${C_GREEN}0.${C_RESET} 返回上一级
 ${C_CYAN}====================================================${C_RESET}
 EOF
   ui_prompt "请输入数字选择 (0-2)："
@@ -3398,19 +3432,25 @@ multi_user_panel() {
   while true; do
     screen_title "多用户管理面板"
     cat <<EOF
- ${C_GREEN}1.${C_RESET} 添加用户
- ${C_GREEN}2.${C_RESET} 查看用户
- ${C_GREEN}3.${C_RESET} 删除用户
- ${C_GREEN}4.${C_RESET} 禁用用户
- ${C_GREEN}5.${C_RESET} 启用用户
- ${C_GREEN}6.${C_RESET} 修改到期时间/流量配额
- ${C_GREEN}7.${C_RESET} 刷新用户状态
- ${C_GREEN}8.${C_RESET} 刷新流量统计
- ${C_GREEN}9.${C_RESET} 重置用户流量
- ${C_GREEN}10.${C_RESET} 分发用户订阅
- ${C_GREEN}11.${C_RESET} 修改用户端口
- ${C_GREEN}12.${C_RESET} 自动刷新流量统计
- ${C_GREEN}0.${C_RESET} => 返回主菜单
+ ${C_YELLOW}[+] 用户管理${C_RESET}
+   ${C_GREEN} 1.${C_RESET} 添加用户
+   ${C_GREEN} 2.${C_RESET} 查看用户
+   ${C_GREEN} 3.${C_RESET} 删除用户
+   ${C_GREEN} 4.${C_RESET} 禁用用户
+   ${C_GREEN} 5.${C_RESET} 启用用户
+
+ ${C_YELLOW}[+] 状态与流量${C_RESET}
+   ${C_GREEN} 6.${C_RESET} 修改到期时间/流量配额
+   ${C_GREEN} 7.${C_RESET} 刷新用户状态
+   ${C_GREEN} 8.${C_RESET} 刷新流量统计
+   ${C_GREEN} 9.${C_RESET} 重置用户流量
+
+ ${C_YELLOW}[+] 订阅与调度${C_RESET}
+   ${C_GREEN}10.${C_RESET} 分发用户订阅
+   ${C_GREEN}11.${C_RESET} 修改用户端口
+   ${C_GREEN}12.${C_RESET} 自动刷新流量统计
+${C_CYAN}----------------------------------------------------${C_RESET}
+   ${C_GREEN} 0.${C_RESET} 返回主菜单
 ${C_CYAN}====================================================${C_RESET}
 EOF
     ui_prompt "请输入数字选择 (0-12)："
@@ -3511,12 +3551,13 @@ ipv6_settings_menu() {
   cat <<EOF
  当前状态：IPv6 $current_ipv6，分享链接 $current_share，监听地址 $current_listen
 ${C_CYAN}----------------------------------------------------${C_RESET}
- ${C_GREEN}1.${C_RESET} 关闭 IPv6，恢复 IPv4 监听
- ${C_GREEN}2.${C_RESET} 开启 IPv6 监听，分享链接继续优先 IPv4
- ${C_GREEN}3.${C_RESET} 开启 IPv6 监听，分享链接优先 IPv6
- ${C_GREEN}4.${C_RESET} 手动设置分享 IP（IPv4 或 IPv6）
- ${C_GREEN}5.${C_RESET} 刷新公网 IP 缓存
- ${C_GREEN}0.${C_RESET} => 返回主菜单
+   ${C_GREEN}1.${C_RESET} 关闭 IPv6，恢复 IPv4 监听
+   ${C_GREEN}2.${C_RESET} 开启 IPv6 监听，分享链接继续优先 IPv4
+   ${C_GREEN}3.${C_RESET} 开启 IPv6 监听，分享链接优先 IPv6
+   ${C_GREEN}4.${C_RESET} 手动设置分享 IP（IPv4 或 IPv6）
+   ${C_GREEN}5.${C_RESET} 刷新公网 IP 缓存
+${C_CYAN}----------------------------------------------------${C_RESET}
+   ${C_GREEN}0.${C_RESET} 返回主菜单
 ${C_CYAN}====================================================${C_RESET}
 EOF
   ui_prompt "请输入数字选择 (0-5)："
@@ -3676,45 +3717,62 @@ menu() {
 
   while true; do
     clear 2>/dev/null || true
-    current_status="$(service_status_text)"
-    multi_user_menu_line=""
-    menu_choices="0-8/33/66/88"
-    invalid_choices="0-8、33、66 或 88"
-    if multi_user_enabled; then
-      multi_user_menu_line="   ${C_GREEN}77.${C_RESET} 多用户管理面板"
-      menu_choices="0-8/33/66/77/88"
-      invalid_choices="0-8、33、66、77 或 88"
+    current_status_badge="$(service_status_badge)"
+    current_nodes="$(node_count)"
+    load_network_settings
+    if [ "$MIHOMO_IPV6" = "true" ]; then
+      if [ "$MIHOMO_PREFER_IPV6" = "true" ]; then
+        ipv6_summary="开启(优先v6)"
+      else
+        ipv6_summary="开启(优先v4)"
+      fi
+    else
+      ipv6_summary="关闭"
     fi
-    
+
+    multi_user_status_line=""
+    multi_user_menu_line=""
+    menu_choices="0-11"
+    invalid_choices="0-11"
+    if multi_user_enabled; then
+      current_users="$(user_count)"
+      multi_user_status_line="  >  ${C_BOLD}多用户${C_RESET}：已启用（${current_users} 个）"
+      multi_user_menu_line="   ${C_GREEN}12.${C_RESET} 多用户管理面板"
+      menu_choices="0-12"
+      invalid_choices="0-12"
+    fi
+
     cat <<EOF
 ${C_CYAN}====================================================${C_RESET}
  [*] ${C_BOLD}Mihomo 一键配置管理面板${C_RESET}
 ${C_CYAN}====================================================${C_RESET}
-  >  ${C_BOLD}作者${C_RESET}：${C_PURPLE}${SCRIPT_AUTHOR}${C_RESET}
-  >  ${C_BOLD}版本${C_RESET}：${C_PURPLE}${SCRIPT_VERSION}${C_RESET}
-  >  ${C_BOLD}状态${C_RESET}：${current_status}
+  >  ${C_BOLD}作者${C_RESET}：${C_PURPLE}${SCRIPT_AUTHOR}${C_RESET}    ${C_BOLD}版本${C_RESET}：${C_PURPLE}${SCRIPT_VERSION}${C_RESET}
+  >  ${C_BOLD}状态${C_RESET}：${current_status_badge}      ${C_BOLD}节点${C_RESET}：${current_nodes} 个    ${C_BOLD}IPv6${C_RESET}：${ipv6_summary}
+EOF
+    [ -n "$multi_user_status_line" ] && printf '%s\n' "$multi_user_status_line"
+    cat <<EOF
 ${C_CYAN}----------------------------------------------------${C_RESET}
  ${C_YELLOW}[+] 节点管理${C_RESET}
-   ${C_GREEN}1.${C_RESET} 一键生成代理节点
-   ${C_GREEN}2.${C_RESET} 查看所有节点链接
-   ${C_GREEN}3.${C_RESET} 删除特定节点
+   ${C_GREEN} 1.${C_RESET} 创建代理节点
+   ${C_GREEN} 2.${C_RESET} 查看节点与订阅
+   ${C_GREEN} 3.${C_RESET} 批量重命名节点
+   ${C_GREEN} 4.${C_RESET} 删除代理节点
 
-  ${C_YELLOW}[+] 核心管理${C_RESET}
-   ${C_GREEN}4.${C_RESET} 更新管理脚本
-   ${C_GREEN}5.${C_RESET} 彻底卸载脚本
-   
-  ${C_YELLOW}[+] 服务运维${C_RESET}
-   ${C_GREEN}6.${C_RESET} 查看 YAML 配置文件
-   ${C_GREEN}7.${C_RESET} 重启 Mihomo 服务
-   ${C_GREEN}8.${C_RESET} 查看服务实时日志
+ ${C_YELLOW}[+] 服务与网络${C_RESET}
+   ${C_GREEN} 5.${C_RESET} 查看 YAML 配置
+   ${C_GREEN} 6.${C_RESET} 重启 Mihomo 服务
+   ${C_GREEN} 7.${C_RESET} 查看实时日志
+   ${C_GREEN} 8.${C_RESET} IPv6 与分享 IP 设置
+   ${C_GREEN} 9.${C_RESET} 日志维护与清理
 
-  ${C_YELLOW}[+] 其他功能${C_RESET}
-   ${C_GREEN}33.${C_RESET} 一键重命名所有节点
-    ${C_GREEN}66.${C_RESET} IPv6 支持设置
-    ${C_GREEN}88.${C_RESET} 日志维护与清理
-$multi_user_menu_line
+ ${C_YELLOW}[+] 系统维护${C_RESET}
+   ${C_GREEN}10.${C_RESET} 更新管理脚本
+   ${C_GREEN}11.${C_RESET} 彻底卸载脚本
+EOF
+    [ -n "$multi_user_menu_line" ] && printf '%s\n' "$multi_user_menu_line"
+    cat <<EOF
 ${C_CYAN}----------------------------------------------------${C_RESET}
- ${C_GREEN}0.${C_RESET} => 退出脚本面板
+   ${C_GREEN} 0.${C_RESET} 退出管理面板
 ${C_CYAN}====================================================${C_RESET}
 EOF
     printf "${C_BOLD}请输入数字选择 ($menu_choices)：${C_RESET}"
@@ -3723,16 +3781,16 @@ EOF
     case "$choice" in
       1) add_node; pause ;;
       2) show_all_nodes; pause ;;
-      3) delete_node; pause ;;
-      4) update_script; pause ;;
-      5) uninstall_all; pause ;;
-      6) show_config; pause ;;
-      7) need_root; ensure_installed; clear 2>/dev/null || true; ui_title "重启 Mihomo 服务"; restart_service; ui_success "服务已重启。"; pause ;;
-      8) show_logs ;;
-      33) rename_all_nodes; pause ;;
-      66) ipv6_settings_menu; pause ;;
-      88) log_maintenance_menu; pause ;;
-      77)
+      3|33) rename_all_nodes; pause ;;
+      4) delete_node; pause ;;
+      5) show_config; pause ;;
+      6) need_root; ensure_installed; clear 2>/dev/null || true; ui_title "重启 Mihomo 服务"; restart_service; ui_success "服务已重启。"; pause ;;
+      7) show_logs ;;
+      8|66) ipv6_settings_menu; pause ;;
+      9|88) log_maintenance_menu; pause ;;
+      10) update_script; pause ;;
+      11) uninstall_all; pause ;;
+      12|77)
         if multi_user_enabled; then
           multi_user_panel; pause
         else

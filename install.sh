@@ -46,7 +46,7 @@ tmp_file="$(make_temp /tmp/mh-install.XXXXXX)"
 if [ -f "./mh.sh" ]; then
   cp ./mh.sh "$tmp_file"
 else
-  curl -fsSL "$RAW_BASE/mh.sh" -o "$tmp_file" || {
+  curl -fsSL --connect-timeout 10 --max-time 30 "$RAW_BASE/mh.sh" -o "$tmp_file" 2>/dev/null || curl -4 -fsSL --connect-timeout 10 --max-time 30 "$RAW_BASE/mh.sh" -o "$tmp_file" || {
     rm -f "$tmp_file"
     exit 1
   }

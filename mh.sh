@@ -29,6 +29,8 @@ MIHOMO_IPV6="${MIHOMO_IPV6:-}"
 MIHOMO_PREFER_IPV6="${MIHOMO_PREFER_IPV6:-}"
 HY2_UP_MBPS=10000
 HY2_DOWN_MBPS=10000
+HY2_STREAM_RECV_WINDOW=26843546
+HY2_CONN_RECV_WINDOW=67108864
 SUPPORTED_PROTO_RE='^(vless-reality|hysteria2|anytls|vless-ws|ss2022|tuicv5)$'
 GITHUB_API="${MIHOMO_GITHUB_API:-https://api.github.com/repos/MetaCubeX/mihomo/releases/latest}"
 SCRIPT_RAW_URL="${MH_SCRIPT_RAW_URL:-https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/mh.sh}"
@@ -1052,6 +1054,7 @@ EOF
       ;;
     hysteria2)
       listener_password_yaml="$(yaml_escape "$listener_cred")"
+      listener_sni_yaml="$(yaml_escape "$listener_value2")"
       listener_cert_yaml="$(yaml_escape "$listener_value3")"
       listener_key_yaml="$(yaml_escape "$listener_value4")"
       listener_salamander_yaml="$(yaml_escape "$listener_value5")"
@@ -1069,7 +1072,20 @@ EOF
     private-key: "$listener_key_yaml"
     up: ${hy2_up_mbps} Mbps
     down: ${hy2_down_mbps} Mbps
+    ignore-client-bandwidth: false
+    bbr-profile: standard
+    initial-stream-receive-window: ${HY2_STREAM_RECV_WINDOW}
+    max-stream-receive-window: ${HY2_STREAM_RECV_WINDOW}
+    initial-connection-receive-window: ${HY2_CONN_RECV_WINDOW}
+    max-connection-receive-window: ${HY2_CONN_RECV_WINDOW}
+    alpn:
+      - h3
 EOF
+      if [ -n "$listener_value2" ] && ! is_ip_address "$listener_value2"; then
+        cat <<EOF
+    masquerade: "https://${listener_sni_yaml}"
+EOF
+      fi
       if [ -n "$listener_salamander_yaml" ]; then
         cat <<EOF
     obfs: salamander
@@ -1090,6 +1106,16 @@ EOF
       "$listener_name_yaml": "$listener_password_yaml"
     certificate: "$listener_cert_yaml"
     private-key: "$listener_key_yaml"
+    padding-scheme: |
+      stop=8
+      0=30-45
+      1=100-400
+      2=400-550,c,500-1100,c,500-1100,c,450-1000,c,450-1000
+      3=9-16,450-1000
+      4=450-1000
+      5=450-1000
+      6=400-950
+      7=400-950
 EOF
       ;;
     vless-ws)
@@ -1613,17 +1639,17 @@ node_share_link() {
       hy2_up_mbps="${hy2_bw%%|*}"
       hy2_down_mbps="${hy2_bw#*|}"
       if [ -n "$salamander_password" ]; then
-        printf 'hysteria2://%s@%s:%s?insecure=1&sni=%s&upmbps=%s&downmbps=%s&obfs=salamander&obfs-password=%s#%s\n' \
+        printf 'hysteria2://%s@%s:%s?insecure=1&sni=%s&alpn=h3&upmbps=%s&downmbps=%s&obfs=salamander&obfs-password=%s#%s\n' \
           "$node_password" "$server_host" "$node_port" "$sni" "$hy2_up_mbps" "$hy2_down_mbps" "$salamander_password" "$link_name"
       else
-        printf 'hysteria2://%s@%s:%s?insecure=1&sni=%s&upmbps=%s&downmbps=%s#%s\n' \
+        printf 'hysteria2://%s@%s:%s?insecure=1&sni=%s&alpn=h3&upmbps=%s&downmbps=%s#%s\n' \
           "$node_password" "$server_host" "$node_port" "$sni" "$hy2_up_mbps" "$hy2_down_mbps" "$link_name"
       fi
       ;;
     anytls)
       node_password="$(url_path "$value1")"
       sni="$(url_query "$value2")"
-      printf 'anytls://%s@%s:%s?insecure=1&sni=%s#%s\n' \
+      printf 'anytls://%s@%s:%s?insecure=1&sni=%s&fp=chrome#%s\n' \
         "$node_password" "$server_host" "$node_port" "$sni" "$link_name"
       ;;
     vless-ws)
@@ -1729,20 +1755,13 @@ add_hysteria2_node() {
     red "下行最大带宽必须是大于 0 的整数（单位 Mbps）。"
     exit 1
   }
-  ui_prompt "是否开启 Salamander 混淆？会增加 CPU 占用，低配机器建议关闭 [y/N]："
-  read -r enable_salamander || true
   salamander_password=""
-  case "$enable_salamander" in
-    y|Y|yes|YES)
-      salamander_password="$(rand_alnum 32)"
-      ;;
-  esac
   cert_pair="$(ensure_tls_cert "$node_name" "$sni")" || exit 1
   cert_file="${cert_pair%%|*}"
   key_file="${cert_pair#*|}"
   hy2_bandwidth="${hy2_up_mbps}:${hy2_down_mbps}"
   append_node "hysteria2|$node_name|$node_port|$node_password|$sni|$cert_file|$key_file|$salamander_password|$hy2_bandwidth"
-  ui_success "Hysteria2 节点已生成并重启服务。"
+  ui_success "Hysteria2 节点已生成并重启服务（已默认启用 HTTP/3 ALPN、BBR 回退与回落伪装）。"
   print_node_link hysteria2 "$node_name" "$node_port" "$node_password" "$sni" "$cert_file" "$key_file" "$salamander_password" "$hy2_bandwidth"
 }
 
@@ -1762,7 +1781,7 @@ add_anytls_node() {
   cert_file="${cert_pair%%|*}"
   key_file="${cert_pair#*|}"
   append_node "anytls|$node_name|$node_port|$node_password|$sni|$cert_file|$key_file||"
-  ui_success "AnyTLS 节点已生成并重启服务。"
+  ui_success "AnyTLS 节点已生成并重启服务（已默认启用优化填充策略与 Chrome 指纹）。"
   print_node_link anytls "$node_name" "$node_port" "$node_password" "$sni" "$cert_file" "$key_file" "" ""
 }
 

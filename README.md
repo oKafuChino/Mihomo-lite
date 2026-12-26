@@ -44,8 +44,8 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 生成节点功能目前内置了以下主流且高效的协议组合：
 
 1.  **VLESS + Reality** 
-2.  **Hysteria2**（支持自定义上下行最大带宽，默认 10000 Mbps）
-3.  **AnyTLS**
+2.  **Hysteria2**（支持自定义上下行最大带宽，默认 10000 Mbps；默认启用 `alpn: h3`、`bbr-profile: standard`、`masquerade` 回落伪装与 2:5 比例 QUIC 接收窗口 `25.6 MiB / 64 MiB`，不默认开启 Salamander 混淆）
+3.  **AnyTLS**（默认启用优化后的首 8 包随机填充与分片策略 `padding-scheme`，分享链接默认附带 `fp=chrome`）
 4.  **VLESS + WebSocket**
 5.  **Shadowsocks 2022**（支持 `2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`）
 6.  **TUIC v5**（支持 `bbr` 拥塞控制与 `h3` ALPN）

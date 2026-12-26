@@ -195,80 +195,53 @@ host_cpu_count() {
   getconf _NPROCESSORS_ONLN 2>/dev/null || printf '1\n'
 }
 
-cpu_quota_count() {
+cpu_quota_raw() {
   if [ -r /sys/fs/cgroup/cpu.max ]; then
     read -r cpu_quota cpu_period < /sys/fs/cgroup/cpu.max || true
     if [ "${cpu_quota:-max}" != "max" ]; then
-      awk -v quota="$cpu_quota" -v period="$cpu_period" 'BEGIN {
-        if (quota > 0 && period > 0) {
-          value = int((quota + period - 1) / period);
-          if (value < 1) value = 1;
-          print value;
-        }
-      }'
+      printf '%s %s\n' "$cpu_quota" "$cpu_period"
       return 0
     fi
   fi
 
-  cpu_quota_file=""
-  cpu_period_file=""
   for cpu_base in /sys/fs/cgroup/cpu /sys/fs/cgroup; do
     if [ -r "$cpu_base/cpu.cfs_quota_us" ] && [ -r "$cpu_base/cpu.cfs_period_us" ]; then
-      cpu_quota_file="$cpu_base/cpu.cfs_quota_us"
-      cpu_period_file="$cpu_base/cpu.cfs_period_us"
-      break
+      read -r cpu_quota < "$cpu_base/cpu.cfs_quota_us" || cpu_quota=""
+      read -r cpu_period < "$cpu_base/cpu.cfs_period_us" || cpu_period=""
+      if [ -n "$cpu_quota" ] && [ -n "$cpu_period" ]; then
+        printf '%s %s\n' "$cpu_quota" "$cpu_period"
+        return 0
+      fi
     fi
   done
+}
 
-  if [ -n "$cpu_quota_file" ]; then
-    cpu_quota="$(cat "$cpu_quota_file" 2>/dev/null || printf '')"
-    cpu_period="$(cat "$cpu_period_file" 2>/dev/null || printf '')"
-    awk -v quota="$cpu_quota" -v period="$cpu_period" 'BEGIN {
-      if (quota > 0 && period > 0) {
-        value = int((quota + period - 1) / period);
-        if (value < 1) value = 1;
-        print value;
-      }
-    }'
-  fi
+cpu_quota_count() {
+  read -r cpu_quota cpu_period <<EOF || true
+$(cpu_quota_raw)
+EOF
+  [ -n "${cpu_quota:-}" ] && [ -n "${cpu_period:-}" ] || return 0
+  awk -v quota="$cpu_quota" -v period="$cpu_period" 'BEGIN {
+    if (quota > 0 && period > 0) {
+      value = int((quota + period - 1) / period);
+      if (value < 1) value = 1;
+      print value;
+    }
+  }'
 }
 
 cpu_quota_milli() {
-  if [ -r /sys/fs/cgroup/cpu.max ]; then
-    read -r cpu_quota cpu_period < /sys/fs/cgroup/cpu.max || true
-    if [ "${cpu_quota:-max}" != "max" ]; then
-      awk -v quota="$cpu_quota" -v period="$cpu_period" 'BEGIN {
-        if (quota > 0 && period > 0) {
-          value = int((quota * 1000 + period - 1) / period);
-          if (value < 1) value = 1;
-          print value;
-        }
-      }'
-      return 0
-    fi
-  fi
-
-  cpu_quota_file=""
-  cpu_period_file=""
-  for cpu_base in /sys/fs/cgroup/cpu /sys/fs/cgroup; do
-    if [ -r "$cpu_base/cpu.cfs_quota_us" ] && [ -r "$cpu_base/cpu.cfs_period_us" ]; then
-      cpu_quota_file="$cpu_base/cpu.cfs_quota_us"
-      cpu_period_file="$cpu_base/cpu.cfs_period_us"
-      break
-    fi
-  done
-
-  if [ -n "$cpu_quota_file" ]; then
-    cpu_quota="$(cat "$cpu_quota_file" 2>/dev/null || printf '')"
-    cpu_period="$(cat "$cpu_period_file" 2>/dev/null || printf '')"
-    awk -v quota="$cpu_quota" -v period="$cpu_period" 'BEGIN {
-      if (quota > 0 && period > 0) {
-        value = int((quota * 1000 + period - 1) / period);
-        if (value < 1) value = 1;
-        print value;
-      }
-    }'
-  fi
+  read -r cpu_quota cpu_period <<EOF || true
+$(cpu_quota_raw)
+EOF
+  [ -n "${cpu_quota:-}" ] && [ -n "${cpu_period:-}" ] || return 0
+  awk -v quota="$cpu_quota" -v period="$cpu_period" 'BEGIN {
+    if (quota > 0 && period > 0) {
+      value = int((quota * 1000 + period - 1) / period);
+      if (value < 1) value = 1;
+      print value;
+    }
+  }'
 }
 
 cpu_quota_severely_limited() {
@@ -584,7 +557,13 @@ bool_value() {
   esac
 }
 
+NETWORK_SETTINGS_LOADED=0
+
 load_network_settings() {
+  if [ "${NETWORK_SETTINGS_LOADED:-0}" = "1" ]; then
+    return 0
+  fi
+
   if [ -r "$NETWORK_ENV_FILE" ]; then
     while IFS='=' read -r network_key network_value; do
       case "$network_key" in
@@ -600,6 +579,7 @@ load_network_settings() {
 
   MIHOMO_IPV6="$(bool_value "${MIHOMO_IPV6:-false}")"
   MIHOMO_PREFER_IPV6="$(bool_value "${MIHOMO_PREFER_IPV6:-false}")"
+  NETWORK_SETTINGS_LOADED=1
 }
 
 write_network_settings() {
@@ -609,6 +589,7 @@ write_network_settings() {
     printf 'MIHOMO_PREFER_IPV6=%s\n' "$MIHOMO_PREFER_IPV6"
   } > "$NETWORK_ENV_FILE"
   chmod 600 "$NETWORK_ENV_FILE"
+  NETWORK_SETTINGS_LOADED=1
 }
 
 listener_address() {
@@ -814,15 +795,22 @@ random_port() {
 }
 
 is_ipv4() {
-  printf '%s\n' "$1" | awk -F. '
-    NF != 4 { exit 1 }
-    {
-      for (i = 1; i <= 4; i++) {
-        if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1
-      }
-      exit 0
-    }
-  '
+  case "$1" in
+    .*|*.|*..*) return 1 ;;
+  esac
+  ipv4_old_ifs="$IFS"
+  IFS='.'
+  # shellcheck disable=SC2086
+  set -- $1
+  IFS="$ipv4_old_ifs"
+  [ "$#" -eq 4 ] || return 1
+  for ipv4_octet in "$1" "$2" "$3" "$4"; do
+    case "$ipv4_octet" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$ipv4_octet" -le 255 ] 2>/dev/null || return 1
+  done
+  return 0
 }
 
 is_ipv6() {
@@ -889,10 +877,18 @@ cached_public_ip() {
   cache_family="$1"
   cache_ip=""
   cache_time=""
+  cache_first=""
   cache_now="$(date +%s 2>/dev/null || printf '0')"
   if [ -r "$PUBLIC_IP_CACHE_FILE" ]; then
-    cache_ip="$(awk -F= -v family="$cache_family" '$1 == family { value = $2 } END { print value }' "$PUBLIC_IP_CACHE_FILE" 2>/dev/null | tr -d '[:space:]')"
-    cache_time="$(awk -F= -v family="${cache_family}_time" '$1 == family { value = $2 } END { print value }' "$PUBLIC_IP_CACHE_FILE" 2>/dev/null | tr -d '[:space:]')"
+    while IFS='=' read -r cache_k cache_v; do
+      [ -n "$cache_first" ] || cache_first="$cache_k=$cache_v"
+      case "$cache_k" in
+        "$cache_family") cache_ip="$cache_v" ;;
+        "${cache_family}_time") cache_time="$cache_v" ;;
+      esac
+    done < "$PUBLIC_IP_CACHE_FILE"
+    cache_ip="$(printf '%s' "$cache_ip" | tr -d '[:space:]')"
+    cache_time="$(printf '%s' "$cache_time" | tr -d '[:space:]')"
     if [ -n "$cache_ip" ]; then
       case "$cache_time" in
         '') ;;
@@ -912,7 +908,8 @@ cached_public_ip() {
       return 0
     fi
 
-    cache_ip="$(sed -n '1p' "$PUBLIC_IP_CACHE_FILE" 2>/dev/null | sed 's/^ipv[46]=//' | tr -d '[:space:]')"
+    cache_ip="${cache_first#ipv[46]=}"
+    cache_ip="$(printf '%s' "$cache_ip" | tr -d '[:space:]')"
     case "$cache_family" in
       ipv6) is_ipv6 "$cache_ip" || return 1 ;;
       *) is_ipv4 "$cache_ip" || return 1 ;;
@@ -1180,31 +1177,23 @@ render_config() {
   cfg_ipv6="$MIHOMO_IPV6"
   cfg_listen_address="$(listener_address)"
   tmp_file="$(make_temp "$CONFIG_DIR/config.XXXXXX")"
-  secret_file="$CONFIG_DIR/controller.secret"
-
-  if [ ! -s "$secret_file" ]; then
-    rand_alnum 32 > "$secret_file"
-    chmod 600 "$secret_file"
-  fi
-  controller_secret="$(cat "$secret_file")"
 
   cat > "$tmp_file" <<EOF
-mixed-port: 7890
-allow-lan: false
-bind-address: 127.0.0.1
-mode: rule
+mode: direct
 log-level: warning
 ipv6: $cfg_ipv6
-external-controller: 127.0.0.1:9090
-secret: "$controller_secret"
+find-process-mode: off
+tcp-concurrent: true
+keep-alive-idle: 600
+keep-alive-interval: 30
 profile:
-  store-selected: true
+  store-selected: false
   store-fake-ip: false
 dns:
   enable: true
-  listen: 127.0.0.1:1053
   ipv6: $cfg_ipv6
-  enhanced-mode: redir-host
+  enhanced-mode: normal
+  cache-algorithm: arc
   nameserver:
     - 1.1.1.1
     - 8.8.8.8
@@ -1376,11 +1365,10 @@ restart_service() {
   manager="$(service_manager)"
   case "$manager" in
     systemd)
-      systemctl daemon-reload
-      systemctl restart "$SERVICE_NAME"
+      systemctl restart "$SERVICE_NAME" </dev/null
       ;;
     openrc)
-      rc-service "$SERVICE_NAME" restart
+      rc-service "$SERVICE_NAME" restart </dev/null
       ;;
     *)
       red "未找到 systemd 或 OpenRC，无法管理 mihomo 服务。"
@@ -2267,7 +2255,7 @@ update_script() {
   tmp_file="$(make_temp /tmp/mh-update.XXXXXX)"
   ui_warn "更新来源：$SCRIPT_RAW_URL"
   ui_section "下载最新脚本"
-  curl -fsSL "$SCRIPT_RAW_URL" -o "$tmp_file" || {
+  curl -fsSL --connect-timeout 10 --max-time 30 "$SCRIPT_RAW_URL" -o "$tmp_file" 2>/dev/null || curl -4 -fsSL --connect-timeout 10 --max-time 30 "$SCRIPT_RAW_URL" -o "$tmp_file" || {
     rm -f "$tmp_file"
     ui_error "更新失败：无法下载最新脚本。"
     exit 1

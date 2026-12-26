@@ -82,7 +82,8 @@ curl -fsSL https://raw.githubusercontent.com/oKafuChino/Mihomo-lite/main/install
 
 脚本默认使用兼顾稳定性和吞吐的 Mihomo 运行参数，降低 Alpine/LXC 小内存环境在高速率下崩溃或断流的概率：
 
-* 默认关闭 `fake-ip` 缓存，DNS 使用 `redir-host`。
+* 默认使用 `mode: direct`、`find-process-mode: off` 与 `tcp-concurrent: true`，关闭未使用的本地 `mixed-port`、外部控制 API、`dns.listen` 与配置持久化写入，降低 CPU、内存与磁盘开销。
+* 默认关闭 `fake-ip` 缓存，DNS 使用 `normal` 模式并启用 `arc` 缓存算法，同时配置 TCP 保活回收僵死连接。
 * 默认日志级别为 `warning`，减少高流量时的日志开销。
 * Mihomo 标准输出和错误输出会写入 `/var/log/mihomo/`，由 `logrotate` 自动轮转；目录总量超过 50MiB 时，脚本只会删除最旧的轮转归档，不会删除当前日志。
 * 初次安装会自动按探测到的资源写入 `GOMEMLIMIT`、`GOGC` 和 `GOMAXPROCS`，并自动写入 `GODEBUG=madvdontneed=1` 以降低 Go 运行时长期保留的 RSS。
